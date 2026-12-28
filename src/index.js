@@ -28,6 +28,11 @@ async function take(env, k, limit, n = 1) {
 }
 const giveBack = (env, k) => env.DB.prepare('UPDATE counts SET n=MAX(n-1,0) WHERE day=? AND k=?').bind(today(), k).run();
 
+// Tells the shop by email when something breaks, once a day for each kind.
+async function alarm(env, key, subject, text) { try { if (await take(env, 'alarm:' + key, 1)) await mail(env, 'contact@getcardflip.com', 'CHECK: ' + subject, text); } catch (e) { console.log('alarm', String(e).slice(0, 200)); } }
+// Every sale pays for more free pictures that day, up to a fixed top.
+const grown = async (env, base) => Math.min(+base + +(env.PER_SALE || 0) * (await used(env, 'sales')), Math.max(+base, 100));
+
 // Who is asking: a member (after log in) or a visitor (a random key kept in their own browser).
 async function who(req, env) {
   const t = (req.headers.get('authorization') || '').replace(/^Bearer /, ''), v = req.headers.get('x-visitor') || '';
@@ -39,7 +44,9 @@ async function who(req, env) {
   if (!visitor) throw new Stop(401, 'visitor', 'Please reload the page and try again.');
   return { owner: visitor, visitor, user: null };
 }
-async function ipKey(req, env) { return 'ip:' + (await hmac(await secret(env), today() + (req.headers.get('cf-connecting-ip') || '0'))).slice(0, 20); }
+async function ipKey(req, env) { return 'ip:' + (await hmac(await secret(env), today() + network(req.headers.get('cf-connecting-ip') || '0'))).slice(0, 20); }
+// One home or phone has a whole block of IPv6 addresses, so those count by their network, not one by one.
+function network(ip) { if (!ip.includes(':') || ip.includes('.')) return ip; const [a, b] = ip.toLowerCase().split('::'), h = a ? a.split(':') : [], t = b ? b.split(':') : []; if (b !== undefined) while (h.length + t.length < 8) h.push('0'); return [...h, ...t].slice(0, 4).map((x) => x.replace(/^0+(?=.)/, '')).join(':'); }
 
 async function google(env, model, parts, config) {
   const r = await fetch(`${env.GOOGLE_BASE || 'https://generativelanguage.googleapis.com'}/v1beta/models/${model}:generateContent`, {
@@ -60,7 +67,7 @@ async function askBackup(env, question, images) {
 }
 // Runs a step on Google, and on the back-up when Google is down. Once a visit has moved to the back-up it stays there.
 async function either(env, main, spare) {
-  if (env.ENGINE !== 'cloudflare') { try { return await main(); } catch (e) { if (env.ENGINE !== 'auto' || (e instanceof Stop && e.status !== 503)) throw e; env.ENGINE = 'cloudflare'; env.why = e.why || String(e).slice(0, 200); } }
+  if (env.ENGINE !== 'cloudflare') { try { return await main(); } catch (e) { if (env.ENGINE !== 'auto' || (e instanceof Stop && e.status !== 503)) throw e; env.ENGINE = 'cloudflare'; env.why = e.why || String(e).slice(0, 200); if (env.why !== 'Google daily cap') await alarm(env, 'google', 'Google picture maker is not answering', `The free back-up maker has taken over. The Google credit may be used up, or Google may be down.\n\n${env.why.replace(/^\[.*?\] /, '')}`); } }
   try { return await spare(); } catch (e) { if (e instanceof Stop) throw e; console.log('backup', String(e).slice(0, 300)); const x = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); x.why = `${env.why || ''} backup: ${String(e).slice(0, 400)}`; throw x; }
 }
 const ask = (env, question, images) => either(env, () => askGoogle(env, question, images), () => askBackup(env, question, images));
@@ -70,19 +77,25 @@ async function askGoogle(env, question, images) {
   try { return JSON.parse(parts.map((p) => p.text || '').join('')); } catch { return null; }
 }
 async function drawBackup(env, scene, photo) {
-  if (!(await take(env, 'backup', +env.BACKUP_PER_DAY))) throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND);
+  if (!env.buyer && !(await take(env, 'backup', +env.BACKUP_PER_DAY))) throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND);
   const small = await shrink(env, photo, 500), f = new FormData();
   f.append('prompt', promptFor(scene)); f.append('input_image_0', new Blob([unb64(small.data)], { type: 'image/jpeg' })); f.append('width', '960'); f.append('height', '1280');
   const form = new Response(f), out = await env.AI.run(BACKUP.draw[env.BACKUP_SIZE] || BACKUP.draw.small, { multipart: { body: form.body, contentType: form.headers.get('content-type') } });
   return out.image ? { data: out.image, type: 'image/jpeg' } : null;
 }
 async function drawGoogle(env, scene, photo) {
-  if (!(await take(env, 'google', +(env.GOOGLE_PER_DAY || 1e6)))) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
+  if (!(env.buyer ? await take(env, 'google-paid', 60) : await take(env, 'google', await grown(env, env.GOOGLE_PER_DAY || 1e6)))) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
   const parts = await google(env, env.IMAGE_MODEL, [{ text: promptFor(scene) }, { inlineData: { mimeType: photo.type, data: photo.data } }], { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:4' } });
   const p = parts.find((x) => x.inlineData?.data && !x.thought); if (!p) return null;
   return { data: p.inlineData.data, type: p.inlineData.mimeType || 'image/png' };
 }
-const imageBudget = (env) => take(env, 'images', +env.IMAGES_PER_DAY);
+// Buyers with a paid picture left have their own allowance, and a third of the free one is kept for people who log in, so bots can't use up the day.
+async function imageBudget(env) {
+  if (env.buyer) return take(env, 'images-paid', 80);
+  const top = await grown(env, env.IMAGES_PER_DAY); if (env.guest && !(await take(env, 'images-guest', Math.ceil(top * 2 / 3)))) return false;
+  return take(env, 'images', top);
+}
+const TAKEN = (env) => (env.guest ? 'Today’s free pictures for new visitors are all taken. Log in with your email to try again, or come back tomorrow. ' : 'Today’s free pictures are all taken. ') + BY_HAND;
 
 // Our own tests, before the doors open. Only a scrambled copy of the key is kept here.
 const tester = async (req, env) => { const k = req.headers.get('x-tester') || ''; return /^[a-f0-9]{64}$/.test(k) && !!env.TESTER && same(await sha(k), env.TESTER); };
@@ -100,20 +113,21 @@ async function make(req, env) {
   const buf = await file.arrayBuffer(), m = new Uint8Array(buf, 0, 4), type = m[0] === 0xff && m[1] === 0xd8 ? 'image/jpeg' : m[0] === 0x89 && m[1] === 0x50 ? 'image/png' : null;
   if (!type) throw new Stop(400, 'photo', 'That file isn’t a JPG or PNG photo. Please pick another one.');
 
-  // Limits first, before anything that costs money.
-  const mine = 'who:' + me.owner, ip = await ipKey(req, env), limit = test ? 12 : +(me.user ? env.PER_MEMBER : env.PER_VISITOR);
-  if (!(await take(env, mine, limit))) throw new Stop(429, 'limit', 'You’ve used today’s free tries. Come back tomorrow. ' + BY_HAND);
-  if (!(await take(env, ip, test ? 12 : +env.PER_MEMBER * 2))) { await giveBack(env, mine); throw new Stop(429, 'limit', 'Today’s free tries from your connection are used up. ' + BY_HAND); }
-  if (!(await take(env, 'checks', +env.IMAGES_PER_DAY * 6))) { await giveBack(env, mine); throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); }
+  // Limits first, before anything that costs money. Someone with a paid picture left isn't held to the free ones.
+  env.buyer = (await creditsOf(env, me)) > 0; env.guest = !me.user && !test;
+  const mine = (env.buyer ? 'buyer:' : 'who:') + me.owner, ip = await ipKey(req, env), limit = test ? 12 : env.buyer ? 10 : +(me.user ? env.PER_MEMBER : env.PER_VISITOR);
+  if (!(await take(env, mine, limit))) throw new Stop(429, 'limit', env.buyer ? 'You’ve made 10 pictures today. Come back tomorrow. Your paid pictures don’t run out.' : 'You’ve used today’s free tries. Come back tomorrow. ' + BY_HAND);
+  if (!env.buyer && !(await take(env, ip, test ? 12 : +env.PER_MEMBER * 2))) { await giveBack(env, mine); throw new Stop(429, 'limit', 'Today’s free tries from your connection are used up. ' + BY_HAND); }
+  if (!(await take(env, env.buyer ? 'checks-paid' : 'checks', env.buyer ? 300 : (await grown(env, env.IMAGES_PER_DAY)) * 6))) { await giveBack(env, mine); throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); }
   const photo = { data: b64(buf), type };
   try {
-    const c = await ask(env, 'Look at this photo. Answer only JSON: {"pet": is a real pet animal (dog, cat, rabbit, bird, horse or similar) clearly visible with its face, true or false, "bad": does it show nudity, sexual content, cruelty or a dead or badly hurt animal, true or false}', [photo]);
+    const c = await ask(env, 'Look at this photo. Answer only JSON: {"pet": is a real pet animal (dog, cat, rabbit, bird, horse or similar) clearly visible with its face, true or false, "bad": does it show nudity, sexual content, hate symbols, cruelty or a dead or badly hurt animal, true or false}', [photo]);
     if (!c || c.bad !== false) throw new Stop(422, 'photo', 'We can’t use that photo. Please pick a clear one of your pet.');
     if (c.pet !== true) throw new Stop(422, 'photo', 'We can’t see a pet’s face in that photo. Please pick a clear one, face toward the camera.');
-    if (!(await imageBudget(env))) throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND);
+    if (!(await imageBudget(env))) { await alarm(env, 'full', 'today’s free pictures are used up', 'Visitors now see a note that sends them to log in or to the photo form. It starts again at midnight UTC.'); throw new Stop(503, 'full', TAKEN(env)); }
     let pic = await draw(env, scene, photo);
     // The automatic check: same animal, natural body. One new try if it fails, when today's budget allows.
-    const judge = async (p) => (p ? await ask(env, 'Photo 1 is a real pet. Photo 2 is an AI picture meant to show the same animal in costume or in a funny place. An impossibly long body or a giant size is intended. Answer only JSON: {"same": does the face, coat color and markings in photo 2 match the animal in photo 1, true or false, "body": is the anatomy free of extra or missing heads, legs, eyes or tails, true or false, "clean": is it free of people, readable words, logos, nudity and gore, true or false}', [photo, p]) : null);
+    const judge = async (p) => (p ? await ask(env, 'Photo 1 is a real pet. Photo 2 is an AI picture meant to show the same animal in costume or in a funny place. An impossibly long body or a giant size is intended. Answer only JSON: {"same": does the face, coat color and markings in photo 2 match the animal in photo 1, true or false, "body": is the anatomy free of extra or missing heads, legs, eyes or tails, true or false, "clean": is it free of people, readable words, logos, hate symbols, nudity and gore, true or false}', [photo, p]) : null);
     let j = await judge(pic);
     if (!(j && j.same && j.body && j.clean) && (await imageBudget(env))) { const again = await draw(env, scene, photo), k = await judge(again); if (again && k && k.clean && (!j || !j.clean || +k.same + +k.body >= +j.same + +j.body)) { pic = again; j = k; } }
     if (!pic || !j || !j.clean) { const e = new Stop(502, 'miss', 'That one didn’t come out right, so we’re not showing it. Try another photo or scene. This try didn’t count.'); e.why = `miss ${env.ENGINE} drawn ${!!pic} check ${JSON.stringify(j)}`; throw e; }
@@ -143,11 +157,12 @@ async function image(env, id, kind) {
   const { value, metadata } = await env.FILES.getWithMetadata(kind + ':' + id, 'stream'); if (!value) throw new Stop(404, 'gone', 'That picture isn’t stored any more.');
   return new Response(value, { headers: { 'content-type': metadata?.type || 'image/png', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });
 }
+const creditsOf = async (env, me) => (await env.DB.prepare('SELECT SUM(n) n FROM credits WHERE owner IN (?,?)').bind(me.owner, me.visitor || '-').first())?.n || 0;
 async function me_(env, me, test) {
   const pics = (await env.DB.prepare('SELECT id,scene,pet,paid,created,expires FROM pics WHERE owner IN (?,?) AND expires>? ORDER BY created DESC LIMIT 60').bind(me.owner, me.visitor || '-', now()).all()).results;
-  const c = (await env.DB.prepare('SELECT SUM(n) n FROM credits WHERE owner IN (?,?)').bind(me.owner, me.visitor || '-').first())?.n || 0;
+  const c = await creditsOf(env, me);
   const first = !pics.some((p) => p.paid), pay = !!env.STRIPE_WEBHOOK_SECRET; // no pay link until payments can unlock pictures
-  return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes' || test, offer: { link: pay ? (first ? env.LINK_FIRST : env.LINK_MORE) : '', price: first ? '$2.99' : '$3.99', three: pay ? env.LINK_THREE : '' } };
+  return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes' || test, offer: { link: pay ? ((test && env.LINK_TEST) || (first ? env.LINK_FIRST : env.LINK_MORE)) : '', price: first ? '$2.99' : '$3.99', three: pay ? env.LINK_THREE : '' } };
 }
 
 async function mail(env, to, subject, text) {
@@ -179,6 +194,10 @@ async function login(req, env) {
       env.DB.prepare('INSERT INTO credits(owner,n) SELECT ?1,n FROM credits WHERE owner=?2 ON CONFLICT(owner) DO UPDATE SET n=n+excluded.n').bind(to, from),
       env.DB.prepare('DELETE FROM credits WHERE owner=?').bind(from));
   }
+  // What was paid for with this same email in another browser, such as TikTok's own, moves in too. The code proved the email is theirs.
+  const other = (await env.DB.prepare("SELECT DISTINCT p.owner FROM payments y JOIN pics p ON p.id=y.pic WHERE lower(y.email)=? AND p.owner LIKE 'v:%' AND y.result IN ('unlocked','credited')").bind(email).all()).results;
+  for (const { owner } of other) if (!/^[a-f0-9]{32,64}$/.test(v) || owner !== 'v:' + (await sha(v))) jobs.push(env.DB.prepare('UPDATE pics SET owner=? WHERE owner=? AND paid=1').bind('u:' + u.id, owner),
+    env.DB.prepare('INSERT INTO credits(owner,n) SELECT ?1,n FROM credits WHERE owner=?2 ON CONFLICT(owner) DO UPDATE SET n=n+excluded.n').bind('u:' + u.id, owner), env.DB.prepare('DELETE FROM credits WHERE owner=?').bind(owner));
   await env.DB.batch(jobs);
   return { token: t, email: u.email };
 }
@@ -200,16 +219,18 @@ const linkSig = async (env, id) => (await hmac(await secret(env), 'download:' + 
 async function stripe(req, env, ctx) {
   const raw = await req.text(), h = Object.fromEntries((req.headers.get('stripe-signature') || '').split(',').map((x) => x.split('=')).filter((x) => x[0] === 't')), sigs = (req.headers.get('stripe-signature') || '').split(',').filter((x) => x.startsWith('v1=')).map((x) => x.slice(3));
   if (!env.STRIPE_WEBHOOK_SECRET || !h.t || Math.abs(now() / 1000 - +h.t) > 300) throw new Stop(400, 'sig', 'bad signature');
-  const good = await hmac(env.STRIPE_WEBHOOK_SECRET, h.t + '.' + raw); if (!sigs.some((s) => same(s, good))) throw new Stop(400, 'sig', 'bad signature');
+  const good = await hmac(env.STRIPE_WEBHOOK_SECRET, h.t + '.' + raw); if (!sigs.some((s) => same(s, good))) { if (/"checkout\.session/.test(raw)) await alarm(env, 'sig', 'a payment message didn’t match our Stripe code', 'A message that looks like a Stripe payment was turned away. If a customer really paid, the STRIPE_WEBHOOK_SECRET in Cloudflare is wrong. Check today’s payments in Stripe. If there are none, someone was only poking at the address.'); throw new Stop(400, 'sig', 'bad signature'); }
   const ev = JSON.parse(raw), s = ev.data?.object || {};
-  if (!['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(ev.type) || s.payment_status !== 'paid') return { ignored: true };
   const deal = JSON.parse(env.LINK_IDS || '{}')[s.payment_link]; if (!deal) return { ignored: true }; // one of the shop's other links
+  // "test" is our own free checkout, used before opening. Stripe says no_payment_required for it.
+  if (!['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(ev.type) || (s.payment_status !== 'paid' && !(deal.test && s.payment_status === 'no_payment_required'))) return { ignored: true };
   const id = String(s.client_reference_id || ''), email = s.customer_details?.email || null, short = s.currency !== 'usd' || s.amount_total < deal.cents;
   const p = /^[a-f0-9]{32}$/.test(id) ? await env.DB.prepare('SELECT * FROM pics WHERE id=?').bind(id).first() : null;
   const result = short || !p ? 'NEEDS A PERSON' : p.paid ? 'credited' : 'unlocked', jobs = [env.DB.prepare('INSERT INTO payments(id,pic,link,amount,email,result,created) VALUES(?,?,?,?,?,?,?)').bind(s.id, id, s.payment_link, s.amount_total, email, result, now())];
   if (p && !short) {
     const extra = p.paid ? deal.n : deal.n - 1;
     if (!p.paid) jobs.push(env.DB.prepare('UPDATE pics SET paid=1,expires=? WHERE id=?').bind(now() + 365 * DAY, id));
+    jobs.push(env.DB.prepare("INSERT INTO counts(day,k,n) VALUES(?,'sales',1) ON CONFLICT(day,k) DO UPDATE SET n=n+1").bind(today()));
     if (extra) jobs.push(env.DB.prepare('INSERT INTO credits(owner,n) SELECT owner,?2 FROM pics WHERE id=?1 ON CONFLICT(owner) DO UPDATE SET n=n+?2').bind(id, extra));
   }
   // The payment and the unlock are saved together, once. If the file or the email then fails, we answer with an error, Stripe
@@ -221,7 +242,7 @@ async function stripe(req, env, ctx) {
   }
   let told = true;
   if (p && !short && (await keepLonger(env, id))) {
-    if (email) told = await mail(env, email, 'Your Cardflip picture is ready', `Thank you! Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${deal.n > 1 ? `You also have ${first.paid ? deal.n : deal.n - 1} more pictures to use on getcardflip.com, in the same browser or after you log in there.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
+    if (email) told = await mail(env, email, 'Your Cardflip picture is ready', `Thank you! Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${deal.n > 1 ? `You also have ${first.paid ? deal.n : deal.n - 1} more pictures to use on getcardflip.com, in the same browser, or after you log in there with this email address.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
   } else told = await mail(env, 'contact@getcardflip.com', 'PAID, NEEDS A PERSON: instant picture', `Stripe checkout ${s.id} was paid, but the picture or the amount didn’t match.\nReference: ${id.slice(0, 60)}\nLook it up in Stripe, then send the picture or refund it.`);
   if (!told) throw new Stop(502, 'mail', 'email not sent yet');
   await env.DB.prepare('UPDATE payments SET sent=1 WHERE id=?').bind(s.id).run();
@@ -249,6 +270,7 @@ async function route(req, env, ctx) {
   if (a === 'pic' && b) {
     if (M === 'DELETE') { await myPic(env, me, b); await erase(env, [b]); await env.DB.prepare('DELETE FROM pics WHERE id=?').bind(b).run(); return { ok: true }; }
     if (M === 'POST' && c === 'unlock') return unlock(env, me, b);
+    if (M === 'POST' && c === 'late') { const p = await myPic(env, me, b); if (!p.paid && (await take(env, 'late', 10))) await alarm(env, 'late:' + b, 'a customer came back from Stripe, but no payment reached us', `Picture ${b}${me.user ? ', account ' + me.user.email : ''}.\nLook for this reference in Stripe’s payments. If it was paid, Stripe’s message to us is failing: send them their picture and check the webhook. If not, they only pressed back.`); return { ok: true }; }
     if (M === 'GET') { const p = await myPic(env, me, b); if (c === 'full' && !p.paid) throw new Stop(402, 'pay', 'This one isn’t paid for yet.'); return image(env, b, c === 'full' ? 'full' : 'view'); }
   }
   throw new Stop(404, 'none', 'Nothing here.');
