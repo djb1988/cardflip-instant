@@ -2,7 +2,9 @@
 export const SETTINGS = {
   "SITE": "https://getcardflip.com",
   "OPEN": "no",
-  "ENGINE": "google",
+  "ENGINE": "auto",
+  "BACKUP_SIZE": "small",
+  "BACKUP_PER_DAY": "20",
   "IMAGE_MODEL": "gemini-3.1-flash-image",
   "CHECK_MODEL": "gemini-3.1-flash-lite",
   "IMAGES_PER_DAY": "30",

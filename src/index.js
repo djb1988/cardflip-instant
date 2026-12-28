@@ -49,17 +49,34 @@ async function google(env, model, parts, config) {
   if (!r.ok) { const why = `${model} ${r.status} ${(await r.text()).slice(0, 700).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ')}`; console.log('google', why); const e = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); e.why = `[key kind: ${kind(env.GOOGLE_AI_KEY)}, ${env.GOOGLE_AI_KEY.length} long; mail key kind: ${kind(env.RESEND_KEY)}, ${env.RESEND_KEY.length} long] ` + why; throw e; }
   return (await r.json()).candidates?.[0]?.content?.parts || [];
 }
-async function ask(env, question, images) {
+// The back-up: Cloudflare's own models, used when Google can't answer. They run in the account's free daily allowance.
+const BACKUP = { check: '@cf/mistralai/mistral-small-3.1-24b-instruct', draw: { small: '@cf/black-forest-labs/flux-2-klein-4b', large: '@cf/black-forest-labs/flux-2-klein-9b' } };
+const shrink = async (env, i, size) => { const r = (await env.IMAGES.input(new Blob([unb64(i.data)]).stream()).transform({ width: size, height: size, fit: 'scale-down' }).output({ format: 'image/jpeg' })).response(); return { data: b64(await r.arrayBuffer()), type: 'image/jpeg' }; };
+async function askBackup(env, question, images) {
+  const small = await Promise.all(images.map((i) => shrink(env, i, 640)));
+  const out = await env.AI.run(BACKUP.check, { messages: [{ role: 'user', content: [{ type: 'text', text: question }, ...small.map((i) => ({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${i.data}` } }))] }], max_tokens: 200, temperature: 0 });
+  const t = typeof out.response === 'object' && out.response ? JSON.stringify(out.response) : String(out.response ?? out.choices?.[0]?.message?.content ?? '');
+  try { return JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { return null; }
+}
+// Runs a step on Google, and on the back-up when Google is down. Once a visit has moved to the back-up it stays there.
+async function either(env, main, spare) {
+  if (env.ENGINE !== 'cloudflare') { try { return await main(); } catch (e) { if (env.ENGINE !== 'auto' || (e instanceof Stop && e.status !== 503)) throw e; env.ENGINE = 'cloudflare'; env.why = e.why || String(e).slice(0, 200); } }
+  try { return await spare(); } catch (e) { if (e instanceof Stop) throw e; console.log('backup', String(e).slice(0, 300)); const x = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); x.why = `${env.why || ''} backup: ${String(e).slice(0, 400)}`; throw x; }
+}
+const ask = (env, question, images) => either(env, () => askGoogle(env, question, images), () => askBackup(env, question, images));
+const draw = (env, scene, photo) => either(env, () => drawGoogle(env, scene, photo), () => drawBackup(env, scene, photo));
+async function askGoogle(env, question, images) {
   const parts = await google(env, env.CHECK_MODEL, [{ text: question }, ...images.map((i) => ({ inlineData: { mimeType: i.type, data: i.data } }))], { responseMimeType: 'application/json', temperature: 0 });
   try { return JSON.parse(parts.map((p) => p.text || '').join('')); } catch { return null; }
 }
-async function draw(env, scene, photo) {
-  if (env.ENGINE === 'cloudflare') {
-    const small = (await env.IMAGES.input(new Blob([unb64(photo.data)]).stream()).transform({ width: 500, height: 500, fit: 'scale-down' }).output({ format: 'image/jpeg' })).response();
-    const f = new FormData(); f.append('prompt', promptFor(scene)); f.append('input_image_0', new Blob([await small.arrayBuffer()], { type: 'image/jpeg' })); f.append('width', '960'); f.append('height', '1280');
-    const form = new Response(f), out = await env.AI.run('@cf/black-forest-labs/flux-2-klein-4b', { multipart: { body: form.body, contentType: form.headers.get('content-type') } });
-    return { data: out.image, type: 'image/jpeg' };
-  }
+async function drawBackup(env, scene, photo) {
+  if (!(await take(env, 'backup', +env.BACKUP_PER_DAY))) throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND);
+  const small = await shrink(env, photo, 500), f = new FormData();
+  f.append('prompt', promptFor(scene)); f.append('input_image_0', new Blob([unb64(small.data)], { type: 'image/jpeg' })); f.append('width', '960'); f.append('height', '1280');
+  const form = new Response(f), out = await env.AI.run(BACKUP.draw[env.BACKUP_SIZE] || BACKUP.draw.small, { multipart: { body: form.body, contentType: form.headers.get('content-type') } });
+  return out.image ? { data: out.image, type: 'image/jpeg' } : null;
+}
+async function drawGoogle(env, scene, photo) {
   const parts = await google(env, env.IMAGE_MODEL, [{ text: promptFor(scene) }, { inlineData: { mimeType: photo.type, data: photo.data } }], { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:4' } });
   const p = parts.find((x) => x.inlineData?.data && !x.thought); if (!p) return null;
   return { data: p.inlineData.data, type: p.inlineData.mimeType || 'image/png' };
