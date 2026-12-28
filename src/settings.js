@@ -1,7 +1,7 @@
 // Everything here is public. Keys are never written in this folder.
 export const SETTINGS = {
   "SITE": "https://getcardflip.com",
-  "OPEN": "no",
+  "OPEN": "yes",
   "ENGINE": "auto",
   "BACKUP_SIZE": "small",
   "BACKUP_PER_DAY": "20",
@@ -14,9 +14,9 @@ export const SETTINGS = {
   "PER_MEMBER": "4",
   "CODES_PER_DAY": "80",
   "MAIL_FROM": "Cardflip <hello@getcardflip.com>",
-  "LINK_FIRST": "https://buy.stripe.com/bJecMY6Wg9968Xe6kx9ws0r",
-  "LINK_MORE": "https://buy.stripe.com/14A3cobcwfxuehy38l9ws0s",
-  "LINK_THREE": "https://buy.stripe.com/14A6oAgwQ2KIgpG7oB9ws0t",
-  "LINK_IDS": '{"plink_1UrmC34BxHKIdiPli55nQQXd":{"n":1,"cents":299},"plink_1UrmC44BxHKIdiPl5QM3Gd49":{"n":1,"cents":399},"plink_1UrmC54BxHKIdiPlr7Aqs1dY":{"n":3,"cents":897}}',
+  "LINK_FIRST": "https://buy.stripe.com/28EbIUdkEfxua1i6kx9ws0w",
+  "LINK_MORE": "https://buy.stripe.com/eVq8wIeoIcliehy10d9ws0y",
+  "LINK_THREE": "https://buy.stripe.com/eVqdR294o0CAa1idMZ9ws0x",
+  "LINK_IDS": '{"plink_1UrnD14BxHKIdiPlgcE9janL":{"n":1,"cents":299},"plink_1UrnDB4BxHKIdiPl9Ynk3WQC":{"n":1,"cents":399},"plink_1UrnD14BxHKIdiPlw9sEto9D":{"n":3,"cents":897}}',
   "TESTER": "4457394041c37ffc065cee1fc6d29b03ec524451c4c9acc054258d80e6f91851"
 };
