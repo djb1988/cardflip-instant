@@ -28,5 +28,13 @@
   },
   "observability": {
     "enabled": true
-  }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+  "preview_urls": false,
+  "workers_dev": true
 }

@@ -66,8 +66,12 @@ async function draw(env, scene, photo) {
 }
 const imageBudget = (env) => take(env, 'images', +env.IMAGES_PER_DAY);
 
+// Our own tests, before the doors open. Only a scrambled copy of the key is kept here.
+const tester = async (req, env) => { const k = req.headers.get('x-tester') || ''; return /^[a-f0-9]{64}$/.test(k) && !!env.TESTER && same(await sha(k), env.TESTER); };
+
 async function make(req, env) {
-  if (env.OPEN !== 'yes') throw new Stop(503, 'closed', 'Instant pictures are closed right now. ' + BY_HAND);
+  const test = await tester(req, env);
+  if (env.OPEN !== 'yes' && !test) throw new Stop(503, 'closed', 'Instant pictures are closed right now. ' + BY_HAND);
   if (+(req.headers.get('content-length') || 0) > 5.5e6) throw new Stop(413, 'big', 'That photo is too large. Please pick one under 5 MB.');
   const me = await who(req, env), f = await req.formData(), file = f.get('photo'), scene = String(f.get('scene') || ''), pet = String(f.get('pet') || '').replace(/[<>\u0000-\u001f]/g, '').slice(0, 40);
   if (f.get('website')) throw new Stop(400, 'form', 'Please reload the page and try again.');
@@ -78,9 +82,9 @@ async function make(req, env) {
   if (!type) throw new Stop(400, 'photo', 'That file isn’t a JPG or PNG photo. Please pick another one.');
 
   // Limits first, before anything that costs money.
-  const mine = 'who:' + me.owner, ip = await ipKey(req, env), limit = +(me.user ? env.PER_MEMBER : env.PER_VISITOR);
+  const mine = 'who:' + me.owner, ip = await ipKey(req, env), limit = test ? 12 : +(me.user ? env.PER_MEMBER : env.PER_VISITOR);
   if (!(await take(env, mine, limit))) throw new Stop(429, 'limit', 'You’ve used today’s free tries. Come back tomorrow. ' + BY_HAND);
-  if (!(await take(env, ip, +env.PER_MEMBER * 2))) { await giveBack(env, mine); throw new Stop(429, 'limit', 'Today’s free tries from your connection are used up. ' + BY_HAND); }
+  if (!(await take(env, ip, test ? 12 : +env.PER_MEMBER * 2))) { await giveBack(env, mine); throw new Stop(429, 'limit', 'Today’s free tries from your connection are used up. ' + BY_HAND); }
   if (!(await take(env, 'checks', +env.IMAGES_PER_DAY * 6))) { await giveBack(env, mine); throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); }
   const photo = { data: b64(buf), type };
   try {
@@ -120,11 +124,11 @@ async function image(env, id, kind) {
   const { value, metadata } = await env.FILES.getWithMetadata(kind + ':' + id, 'stream'); if (!value) throw new Stop(404, 'gone', 'That picture isn’t stored any more.');
   return new Response(value, { headers: { 'content-type': metadata?.type || 'image/png', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });
 }
-async function me_(env, me) {
+async function me_(env, me, test) {
   const pics = (await env.DB.prepare('SELECT id,scene,pet,paid,created,expires FROM pics WHERE owner IN (?,?) AND expires>? ORDER BY created DESC LIMIT 60').bind(me.owner, me.visitor || '-', now()).all()).results;
   const c = (await env.DB.prepare('SELECT SUM(n) n FROM credits WHERE owner IN (?,?)').bind(me.owner, me.visitor || '-').first())?.n || 0;
   const first = !pics.some((p) => p.paid);
-  return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes', offer: { link: first ? env.LINK_FIRST : env.LINK_MORE, price: first ? '$2.99' : '$3.99', three: env.LINK_THREE } };
+  return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes' || test, offer: { link: first ? env.LINK_FIRST : env.LINK_MORE, price: first ? '$2.99' : '$3.99', three: env.LINK_THREE } };
 }
 
 async function mail(env, to, subject, text) {
@@ -207,15 +211,15 @@ async function stripe(req, env, ctx) {
 
 async function route(req, env, ctx) {
   const url = new URL(req.url), [, , a, b, c] = url.pathname.split('/'), M = req.method;
-  if (!url.pathname.startsWith('/api/')) throw new Stop(404, 'none', 'Nothing here.');
+  if (!url.pathname.startsWith('/api/')) return M === 'GET' ? Response.redirect(env.SITE + url.pathname, 302) : new Response(null, { status: 404 });
   if (a === 'stripe' && M === 'POST') return stripe(req, env, ctx);
   if (a === 'health') return { ok: true, open: env.OPEN === 'yes', google: !!env.GOOGLE_AI_KEY, mail: !!env.RESEND_KEY, stripe: !!env.STRIPE_WEBHOOK_SECRET };
   if (a === 'shared' && M === 'GET') { if (!/^[a-f0-9]{32}$/.test(b || '') || !same(String(c || ''), await linkSig(env, b))) throw new Stop(404, 'gone', 'That link isn’t right.'); const p = await env.DB.prepare('SELECT paid FROM pics WHERE id=?').bind(b).first(); if (!p?.paid) throw new Stop(404, 'gone', 'We can’t find that picture.'); return image(env, b, 'full'); }
-  if (a === 'code' && M === 'POST') return sendCode(req, env);
+  if (a === 'code' && M === 'POST') { if (env.OPEN !== 'yes' && !(await tester(req, env))) throw new Stop(503, 'closed', 'Log in isn’t open yet.'); return sendCode(req, env); }
   if (a === 'login' && M === 'POST') return login(req, env);
   if (a === 'make' && M === 'POST') return make(req, env);
   const me = await who(req, env);
-  if (a === 'me' && M === 'GET') return me_(env, me);
+  if (a === 'me' && M === 'GET') return me_(env, me, await tester(req, env));
   if (a === 'logout' && M === 'POST') { if (me.session) await env.DB.prepare('DELETE FROM sessions WHERE hash=?').bind(me.session).run(); return { ok: true }; }
   if (a === 'me' && M === 'DELETE') {
     const ids = (await env.DB.prepare('SELECT id FROM pics WHERE owner IN (?,?)').bind(me.owner, me.visitor || '-').all()).results.map((x) => x.id); await erase(env, ids);
@@ -237,7 +241,7 @@ let ready; const tables = (env) => (ready ||= env.DB.batch(TABLES.map((t) => env
 export default {
   async fetch(req, bound, ctx) {
     const env = { ...SETTINGS, ...bound };
-    const from = req.headers.get('origin') || '', okay = from === env.SITE, cors = okay ? { 'access-control-allow-origin': from, vary: 'origin', 'access-control-allow-headers': 'authorization,content-type,x-visitor', 'access-control-allow-methods': 'GET,POST,DELETE', 'access-control-max-age': '86400' } : { vary: 'origin' };
+    const from = req.headers.get('origin') || '', okay = from === env.SITE, cors = okay ? { 'access-control-allow-origin': from, vary: 'origin', 'access-control-allow-headers': 'authorization,content-type,x-visitor,x-tester', 'access-control-allow-methods': 'GET,POST,DELETE', 'access-control-max-age': '86400' } : { vary: 'origin' };
     if (req.method === 'OPTIONS') return new Response(null, { status: okay ? 204 : 403, headers: cors });
     let r;
     try { await tables(env); const x = await route(req, env, ctx); r = x instanceof Response ? x : Response.json(x); }

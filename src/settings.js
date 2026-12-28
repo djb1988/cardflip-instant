@@ -13,5 +13,6 @@ export const SETTINGS = {
   "LINK_FIRST": "",
   "LINK_MORE": "",
   "LINK_THREE": "",
-  "LINK_IDS": "{}"
+  "LINK_IDS": "{}",
+  "TESTER": "4457394041c37ffc065cee1fc6d29b03ec524451c4c9acc054258d80e6f91851"
 };
