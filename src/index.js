@@ -46,7 +46,7 @@ async function google(env, model, parts, config) {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GOOGLE_AI_KEY || '' },
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: config }), signal: AbortSignal.timeout(70000),
   });
-  if (!r.ok) { const why = `${model} ${r.status} ${(await r.text()).slice(0, 700).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ')}`; console.log('google', why); const e = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); e.why = why; throw e; }
+  if (!r.ok) { const why = `${model} ${r.status} ${(await r.text()).slice(0, 700).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ')}`; console.log('google', why); const e = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); e.why = `[key kind: ${kind(env.GOOGLE_AI_KEY)}, ${env.GOOGLE_AI_KEY.length} long; mail key kind: ${kind(env.RESEND_KEY)}, ${env.RESEND_KEY.length} long] ` + why; throw e; }
   return (await r.json()).candidates?.[0]?.content?.parts || [];
 }
 async function ask(env, question, images) {
@@ -238,9 +238,18 @@ async function route(req, env, ctx) {
 // Makes the tables the first time this server runs, so setting it up needs no separate step.
 let ready; const tables = (env) => (ready ||= env.DB.batch(TABLES.map((t) => env.DB.prepare(t))).catch((e) => { ready = null; throw e; }));
 
+// Pasted keys can carry a space, quotes or end up in each other's box. This puts them right and never shows them.
+const kind = (k) => (!k ? 'empty' : /^re_/.test(k) ? 'resend' : /^(AIza|AQ\.)/.test(k) ? 'google' : 'other');
+function setUp(bound) {
+  const env = { ...SETTINGS, ...bound }, tidy = (k) => String(k || '').trim().replace(/^[A-Z_]+=/, '').replace(/^["']|["']$/g, '').trim();
+  env.GOOGLE_AI_KEY = tidy(bound.GOOGLE_AI_KEY); env.RESEND_KEY = tidy(bound.RESEND_KEY); if (bound.STRIPE_WEBHOOK_SECRET) env.STRIPE_WEBHOOK_SECRET = tidy(bound.STRIPE_WEBHOOK_SECRET);
+  if (kind(env.GOOGLE_AI_KEY) === 'resend' && kind(env.RESEND_KEY) !== 'resend') [env.GOOGLE_AI_KEY, env.RESEND_KEY] = [env.RESEND_KEY, env.GOOGLE_AI_KEY];
+  return env;
+}
+
 export default {
   async fetch(req, bound, ctx) {
-    const env = { ...SETTINGS, ...bound };
+    const env = setUp(bound);
     const from = req.headers.get('origin') || '', okay = from === env.SITE, cors = okay ? { 'access-control-allow-origin': from, vary: 'origin', 'access-control-allow-headers': 'authorization,content-type,x-visitor,x-tester', 'access-control-allow-methods': 'GET,POST,DELETE', 'access-control-max-age': '86400' } : { vary: 'origin' };
     if (req.method === 'OPTIONS') return new Response(null, { status: okay ? 204 : 403, headers: cors });
     let r;
@@ -249,7 +258,7 @@ export default {
     r = new Response(r.body, r); for (const [k, v] of Object.entries(cors)) r.headers.set(k, v); return r;
   },
   async scheduled(_, bound) {
-    const env = { ...SETTINGS, ...bound }; await tables(env);
+    const env = setUp(bound); await tables(env);
     const old = (await env.DB.prepare('SELECT id FROM pics WHERE expires<? LIMIT 400').bind(now()).all()).results.map((x) => x.id);
     for (let i = 0; i < old.length; i += 20) await erase(env, old.slice(i, i + 20));
     await env.DB.batch([env.DB.prepare('DELETE FROM pics WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM codes WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM payments WHERE created<?').bind(now() - 365 * DAY), env.DB.prepare('DELETE FROM sessions WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM counts WHERE day<?').bind(new Date(now() - 2 * DAY).toISOString().slice(0, 10))]);
