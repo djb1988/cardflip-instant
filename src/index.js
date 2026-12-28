@@ -46,7 +46,7 @@ async function google(env, model, parts, config) {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GOOGLE_AI_KEY || '' },
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: config }), signal: AbortSignal.timeout(70000),
   });
-  if (!r.ok) { console.log('google', model, r.status, (await r.text()).slice(0, 300)); throw new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); }
+  if (!r.ok) { const why = `${model} ${r.status} ${(await r.text()).slice(0, 700).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ')}`; console.log('google', why); const e = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); e.why = why; throw e; }
   return (await r.json()).candidates?.[0]?.content?.parts || [];
 }
 async function ask(env, question, images) {
@@ -245,7 +245,7 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { status: okay ? 204 : 403, headers: cors });
     let r;
     try { await tables(env); const x = await route(req, env, ctx); r = x instanceof Response ? x : Response.json(x); }
-    catch (e) { if (!(e instanceof Stop)) console.log('error', e.stack || e); r = Response.json({ code: e.code || 'error', message: e instanceof Stop ? e.message : 'Something went wrong on our side. ' + BY_HAND }, { status: e instanceof Stop ? e.status : 500 }); }
+    catch (e) { if (!(e instanceof Stop)) console.log('error', e.stack || e); const seen = await tester(req, env).catch(() => false); r = Response.json({ code: e.code || 'error', message: (e instanceof Stop ? e.message : 'Something went wrong on our side. ' + BY_HAND) + (seen ? ' [test: ' + (e.why || (e instanceof Stop ? e.code : String(e.message || e))).slice(0, 700) + ']' : '') }, { status: e instanceof Stop ? e.status : 500 }); }
     r = new Response(r.body, r); for (const [k, v] of Object.entries(cors)) r.headers.set(k, v); return r;
   },
   async scheduled(_, bound) {
