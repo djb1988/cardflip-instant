@@ -116,7 +116,7 @@ async function make(req, env) {
     const judge = async (p) => (p ? await ask(env, 'Photo 1 is a real pet. Photo 2 is an AI picture meant to show the same animal in costume or in a funny place. An impossibly long body or a giant size is intended. Answer only JSON: {"same": does the face, coat color and markings in photo 2 match the animal in photo 1, true or false, "body": is the anatomy free of extra or missing heads, legs, eyes or tails, true or false, "clean": is it free of people, readable words, logos, nudity and gore, true or false}', [photo, p]) : null);
     let j = await judge(pic);
     if (!(j && j.same && j.body && j.clean) && (await imageBudget(env))) { const again = await draw(env, scene, photo), k = await judge(again); if (again && k && k.clean && (!j || !j.clean || +k.same + +k.body >= +j.same + +j.body)) { pic = again; j = k; } }
-    if (!pic || !j || !j.clean) throw new Stop(502, 'miss', 'That one didn’t come out right, so we’re not showing it. Try another photo or scene. This try didn’t count.');
+    if (!pic || !j || !j.clean) { const e = new Stop(502, 'miss', 'That one didn’t come out right, so we’re not showing it. Try another photo or scene. This try didn’t count.'); e.why = `miss ${env.ENGINE} drawn ${!!pic} check ${JSON.stringify(j)}`; throw e; }
 
     const id = rand(16), bytes = unb64(pic.data), life = 30 * DAY, ttl = { expirationTtl: life / 1000 };
     await env.FILES.put('full:' + id, bytes, { ...ttl, metadata: { type: pic.type } });
