@@ -92,6 +92,7 @@ async function make(req, env) {
   if (env.OPEN !== 'yes' && !test) throw new Stop(503, 'closed', 'Instant pictures are closed right now. ' + BY_HAND);
   if (+(req.headers.get('content-length') || 0) > 5.5e6) throw new Stop(413, 'big', 'That photo is too large. Please pick one under 5 MB.');
   const me = await who(req, env), f = await req.formData(), file = f.get('photo'), scene = String(f.get('scene') || ''), pet = String(f.get('pet') || '').replace(/[<>\u0000-\u001f]/g, '').slice(0, 40);
+  if (test && f.get('engine') === 'cloudflare') env.ENGINE = 'cloudflare';
   if (f.get('website')) throw new Stop(400, 'form', 'Please reload the page and try again.');
   if (!Object.hasOwn(SCENES, scene)) throw new Stop(400, 'scene', 'Please pick a scene.');
   if (!file || typeof file === 'string' || file.size < 2000) throw new Stop(400, 'photo', 'Please add a photo of your pet.');

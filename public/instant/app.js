@@ -47,7 +47,7 @@
     e.preventDefault(); if(busy){ return; } $('msg').textContent=''; var f=$('photo').files[0]; if(!f){ $('msg').textContent='Add a photo of your pet first.'; return; }
     working(true); $('stage').scrollIntoView({block:'center',behavior:'smooth'}); track('instant_make',{scene:scene});
     try{ var p; try{ p=await small(f); }catch(x){ throw new Error('This browser can’t open that photo. Please pick a JPG or PNG.'); }
-      var d=new FormData(); d.append('photo',p,'pet.jpg'); d.append('scene',scene); d.append('pet',$('pet').value); d.append('website',$('website').value);
+      var d=new FormData(); d.append('photo',p,'pet.jpg'); d.append('scene',scene); d.append('pet',$('pet').value); d.append('website',$('website').value); if(Q.get('engine')){ d.append('engine',Q.get('engine')); }
       last=await api('POST','make',d); await keep(last.id,p).catch(function(){}); await show($('big'),last.id); $('big').alt='Your AI-made picture, with a watermark'; $('tag').textContent='AI-made, your preview'; me=await api('GET','me'); result(); track('instant_ready',{scene:scene});
     }catch(x){ last=null; pick(scene); $('msg').textContent=x.message; track('instant_error',{code:x.code||'other'}); $('msg').scrollIntoView({block:'center',behavior:'smooth'}); }
     working(false); };
