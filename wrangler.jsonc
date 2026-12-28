@@ -1,0 +1,32 @@
+{
+  "name": "cardflip-instant",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-01",
+  "ai": {
+    "binding": "AI"
+  },
+  "images": {
+    "binding": "IMAGES"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "FILES",
+      "id": "b7aa770f737f44bd93fc9a89c96aee5f"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cardflip-instant",
+      "database_id": "4731deb0-0a69-4b0d-8941-4d2d99f329b9"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "17 8 * * *"
+    ]
+  },
+  "observability": {
+    "enabled": true
+  }
+}
