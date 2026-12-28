@@ -77,6 +77,7 @@ async function drawBackup(env, scene, photo) {
   return out.image ? { data: out.image, type: 'image/jpeg' } : null;
 }
 async function drawGoogle(env, scene, photo) {
+  if (!(await take(env, 'google', +(env.GOOGLE_PER_DAY || 1e6)))) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
   const parts = await google(env, env.IMAGE_MODEL, [{ text: promptFor(scene) }, { inlineData: { mimeType: photo.type, data: photo.data } }], { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:4' } });
   const p = parts.find((x) => x.inlineData?.data && !x.thought); if (!p) return null;
   return { data: p.inlineData.data, type: p.inlineData.mimeType || 'image/png' };
@@ -120,7 +121,7 @@ async function make(req, env) {
     await env.FILES.put('full:' + id, bytes, { ...ttl, metadata: { type: pic.type } });
     await env.FILES.put('view:' + id, await watermark(env, bytes), { ...ttl, metadata: { type: 'image/jpeg' } });
     await env.DB.prepare("INSERT INTO pics(id,owner,scene,pet,status,created,expires) VALUES(?,?,?,?,'ready',?,?)").bind(id, me.owner, scene, pet, now(), now() + life).run();
-    return { id, scene, pet, sure: !!(j.same && j.body), left: Math.max(0, limit - (await used(env, mine))) };
+    return { id, scene, pet, ...(test ? { test: `${env.ENGINE === 'cloudflare' ? 'back-up' : 'Google'} ${j.same ? 'same' : 'NOT same'} ${j.body ? 'body ok' : 'BODY'} ${env.why || ''}` } : {}), sure: !!(j.same && j.body), left: Math.max(0, limit - (await used(env, mine))) };
   } catch (e) { await giveBack(env, mine); throw e; }
 }
 const used = async (env, k) => (await env.DB.prepare('SELECT n FROM counts WHERE day=? AND k=?').bind(today(), k).first())?.n || 0;
