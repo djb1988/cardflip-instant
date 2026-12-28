@@ -52,13 +52,13 @@
     }catch(x){ last=null; pick(scene); $('msg').textContent=x.message; track('instant_error',{code:x.code||'other'}); $('msg').scrollIntoView({block:'center',behavior:'smooth'}); }
     working(false); };
   function price(el){ el.textContent=me.credits?'Use one of your '+me.credits+' paid pictures':'Get it without the watermark, '+me.offer.price; }
-  function result(){ var n=last.pet||'your pet'; $('form').hidden=true; $('result').hidden=false; $('resHead').textContent='Here’s '+n+'.'; $('resText').textContent=(last.sure?'':'Our check wasn’t sure about this one, so look closely at the face and markings. ')+(last.left?'You have '+last.left+' more free '+(last.left===1?'try':'tries')+' today.':'That was your last free try today.')+(last.test?' [test: '+last.test+']':''); price($('buy')); $('again').hidden=!last.left; $('save').hidden=!!me.email; $('result').focus({preventScroll:true}); $('maker').scrollIntoView({block:'start',behavior:'smooth'}); }
+  function result(){ var n=last.pet||'your pet'; $('form').hidden=true; $('result').hidden=false; $('resHead').textContent='Here’s '+n+'.'; $('resText').textContent=(last.sure?'':'Our check wasn’t sure about this one, so look closely at the face and markings. ')+(last.left?'You have '+last.left+' more free '+(last.left===1?'try':'tries')+' today.':'That was your last free try today.')+(last.test?' [test: '+last.test+']':''); price($('buy')); $('buy3').hidden=!me.offer.three||!!me.credits; $('again').hidden=!last.left; $('save').hidden=!!me.email; $('result').focus({preventScroll:true}); $('maker').scrollIntoView({block:'start',behavior:'smooth'}); }
   $('again').onclick=function(){ last=null; $('result').hidden=true; $('form').hidden=false; $('tag').textContent='AI-made example'; pick(scene); };
   $('film').onclick=function(){ film(last,$('film'),$('vmsg')); }; $('vidNo').onclick=function(){ $('vdlg').close(); };
-  async function buy(id,out){ out.textContent=''; try{ if(me.credits){ await api('POST','pic/'+id+'/unlock'); await get(id); await mine(); return; }
-      if(!me.offer.link){ throw new Error('Payment isn’t open yet. Your picture is saved, so you can come back for it.'); } track('checkout_click',{place:'instant'}); mem('cf_paying',id); if(demo){ await window.CF_DEMO('PAY',id); return paid(id); }
-      location.assign(me.offer.link+'?client_reference_id='+id+(me.email?'&prefilled_email='+encodeURIComponent(me.email):'')); }catch(x){ out.textContent=x.message; } }
-  $('buy').onclick=function(){ buy(last.id,$('vmsg')); };
+  async function buy(id,out,three){ out.textContent=''; try{ if(me.credits){ await api('POST','pic/'+id+'/unlock'); await get(id); await mine(); return; }
+      var link=three?me.offer.three:me.offer.link; if(!link){ throw new Error('Payment isn’t open yet. Your picture is saved, so you can come back for it.'); } track('checkout_click',{place:three?'instant three':'instant'}); mem('cf_paying',id); if(demo){ await window.CF_DEMO('PAY',id); return paid(id); }
+      location.assign(link+'?client_reference_id='+id+(me.email?'&prefilled_email='+encodeURIComponent(me.email):'')); }catch(x){ out.textContent=x.message; } }
+  $('buy').onclick=function(){ buy(last.id,$('vmsg')); }; $('buy3').onclick=function(){ buy(last.id,$('vmsg'),true); };
   async function get(id){ var p=(me.pics||[]).find(function(x){ return x.id===id; }); save(await api('GET','pic/'+id+'/full'),p&&p.pet); }
 
   // Back from Stripe: wait for the payment to be confirmed, then show the finished picture.

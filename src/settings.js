@@ -13,9 +13,9 @@ export const SETTINGS = {
   "PER_MEMBER": "4",
   "CODES_PER_DAY": "80",
   "MAIL_FROM": "Cardflip <hello@getcardflip.com>",
-  "LINK_FIRST": "",
-  "LINK_MORE": "",
-  "LINK_THREE": "",
-  "LINK_IDS": "{}",
+  "LINK_FIRST": "https://buy.stripe.com/bJecMY6Wg9968Xe6kx9ws0r",
+  "LINK_MORE": "https://buy.stripe.com/14A3cobcwfxuehy38l9ws0s",
+  "LINK_THREE": "https://buy.stripe.com/14A6oAgwQ2KIgpG7oB9ws0t",
+  "LINK_IDS": '{"plink_1UrmC34BxHKIdiPli55nQQXd":{"n":1,"cents":299},"plink_1UrmC44BxHKIdiPl5QM3Gd49":{"n":1,"cents":399},"plink_1UrmC54BxHKIdiPlr7Aqs1dY":{"n":3,"cents":897}}',
   "TESTER": "4457394041c37ffc065cee1fc6d29b03ec524451c4c9acc054258d80e6f91851"
 };

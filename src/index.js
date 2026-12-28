@@ -146,8 +146,8 @@ async function image(env, id, kind) {
 async function me_(env, me, test) {
   const pics = (await env.DB.prepare('SELECT id,scene,pet,paid,created,expires FROM pics WHERE owner IN (?,?) AND expires>? ORDER BY created DESC LIMIT 60').bind(me.owner, me.visitor || '-', now()).all()).results;
   const c = (await env.DB.prepare('SELECT SUM(n) n FROM credits WHERE owner IN (?,?)').bind(me.owner, me.visitor || '-').first())?.n || 0;
-  const first = !pics.some((p) => p.paid);
-  return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes' || test, offer: { link: first ? env.LINK_FIRST : env.LINK_MORE, price: first ? '$2.99' : '$3.99', three: env.LINK_THREE } };
+  const first = !pics.some((p) => p.paid), pay = !!env.STRIPE_WEBHOOK_SECRET; // no pay link until payments can unlock pictures
+  return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes' || test, offer: { link: pay ? (first ? env.LINK_FIRST : env.LINK_MORE) : '', price: first ? '$2.99' : '$3.99', three: pay ? env.LINK_THREE : '' } };
 }
 
 async function mail(env, to, subject, text) {
