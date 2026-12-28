@@ -121,8 +121,9 @@ async function make(req, env) {
   if (!(await take(env, env.buyer ? 'checks-paid' : 'checks', env.buyer ? 300 : (await grown(env, env.IMAGES_PER_DAY)) * 6))) { await giveBack(env, mine); throw new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); }
   const photo = { data: b64(buf), type };
   try {
-    const c = await ask(env, 'Look at this photo. Answer only JSON: {"pet": is a real pet animal (dog, cat, rabbit, bird, horse or similar) clearly visible with its face, true or false, "bad": does it show nudity, sexual content, hate symbols, cruelty or a dead or badly hurt animal, true or false}', [photo]);
+    const c = await ask(env, 'Look at this photo. Answer only JSON: {"pet": is a real pet animal (dog, cat, rabbit, bird, horse or similar) clearly visible with its face, true or false, "bad": does it show nudity, sexual content, hate symbols, cruelty or a dead or badly hurt animal, true or false, "person": is a person\'s face the main subject or about as prominent as the animal, or is a child\'s face clearly visible anywhere, true or false}', [photo]);
     if (!c || c.bad !== false) throw new Stop(422, 'photo', 'We can’t use that photo. Please pick a clear one of your pet.');
+    if (c.person === true) throw new Stop(422, 'person', 'That photo has a person in it, and this page is for pets only. Pick one of just your pet, or crop the person out. This try didn’t count.');
     if (c.pet !== true) throw new Stop(422, 'photo', 'We can’t see a pet’s face in that photo. Please pick a clear one, face toward the camera.');
     if (!(await imageBudget(env))) { await alarm(env, 'full', 'today’s free pictures are used up', 'Visitors now see a note that sends them to log in or to the photo form. It starts again at midnight UTC.'); throw new Stop(503, 'full', TAKEN(env)); }
     let pic = await draw(env, scene, photo);
@@ -192,12 +193,12 @@ async function login(req, env) {
     const from = 'v:' + (await sha(v)), to = 'u:' + u.id;
     jobs.push(env.DB.prepare('UPDATE pics SET owner=? WHERE owner=?').bind(to, from),
       env.DB.prepare('INSERT INTO credits(owner,n) SELECT ?1,n FROM credits WHERE owner=?2 ON CONFLICT(owner) DO UPDATE SET n=n+excluded.n').bind(to, from),
-      env.DB.prepare('DELETE FROM credits WHERE owner=?').bind(from));
+      env.DB.prepare('DELETE FROM credits WHERE owner=?').bind(from), env.DB.prepare('UPDATE packs SET owner=? WHERE owner=?').bind(to, from));
   }
   // What was paid for with this same email in another browser, such as TikTok's own, moves in too. The code proved the email is theirs.
   const other = (await env.DB.prepare("SELECT DISTINCT p.owner FROM payments y JOIN pics p ON p.id=y.pic WHERE lower(y.email)=? AND p.owner LIKE 'v:%' AND y.result IN ('unlocked','credited')").bind(email).all()).results;
   for (const { owner } of other) if (!/^[a-f0-9]{32,64}$/.test(v) || owner !== 'v:' + (await sha(v))) jobs.push(env.DB.prepare('UPDATE pics SET owner=? WHERE owner=? AND paid=1').bind('u:' + u.id, owner),
-    env.DB.prepare('INSERT INTO credits(owner,n) SELECT ?1,n FROM credits WHERE owner=?2 ON CONFLICT(owner) DO UPDATE SET n=n+excluded.n').bind('u:' + u.id, owner), env.DB.prepare('DELETE FROM credits WHERE owner=?').bind(owner));
+    env.DB.prepare('INSERT INTO credits(owner,n) SELECT ?1,n FROM credits WHERE owner=?2 ON CONFLICT(owner) DO UPDATE SET n=n+excluded.n').bind('u:' + u.id, owner), env.DB.prepare('DELETE FROM credits WHERE owner=?').bind(owner), env.DB.prepare('UPDATE packs SET owner=? WHERE owner=?').bind('u:' + u.id, owner));
   await env.DB.batch(jobs);
   return { token: t, email: u.email };
 }
@@ -216,11 +217,22 @@ async function unlock(env, me, id) {
 }
 const linkSig = async (env, id) => (await hmac(await secret(env), 'download:' + id)).slice(0, 40);
 
+// A refund takes back the pictures from that purchase that weren't used yet. Finished ones stay. A part refund takes back its share.
+async function refunded(env, s) {
+  const p = s.payment_intent ? await env.DB.prepare('SELECT * FROM packs WHERE intent=?').bind(String(s.payment_intent)).first() : null; if (!p || !(s.amount > 0)) return { ignored: true };
+  const back = Math.min(p.extra, Math.floor((p.n * (s.amount_refunded || 0)) / s.amount + 0.01)), take = back - p.undone; if (take <= 0) return { repeat: true };
+  await env.DB.batch([
+    env.DB.prepare('UPDATE credits SET n=MAX(0,n-?1) WHERE owner=(SELECT owner FROM packs WHERE intent=?2 AND undone=?3)').bind(take, p.intent, p.undone),
+    env.DB.prepare('UPDATE packs SET undone=?1 WHERE intent=?2 AND undone=?3').bind(back, p.intent, p.undone)]);
+  return { ok: true, back: take };
+}
+
 async function stripe(req, env, ctx) {
   const raw = await req.text(), h = Object.fromEntries((req.headers.get('stripe-signature') || '').split(',').map((x) => x.split('=')).filter((x) => x[0] === 't')), sigs = (req.headers.get('stripe-signature') || '').split(',').filter((x) => x.startsWith('v1=')).map((x) => x.slice(3));
   if (!env.STRIPE_WEBHOOK_SECRET || !h.t || Math.abs(now() / 1000 - +h.t) > 300) throw new Stop(400, 'sig', 'bad signature');
   const good = await hmac(env.STRIPE_WEBHOOK_SECRET, h.t + '.' + raw); if (!sigs.some((s) => same(s, good))) { if (/"checkout\.session/.test(raw)) await alarm(env, 'sig', 'a payment message didn’t match our Stripe code', 'A message that looks like a Stripe payment was turned away. If a customer really paid, the STRIPE_WEBHOOK_SECRET in Cloudflare is wrong. Check today’s payments in Stripe. If there are none, someone was only poking at the address.'); throw new Stop(400, 'sig', 'bad signature'); }
   const ev = JSON.parse(raw), s = ev.data?.object || {};
+  if (ev.type === 'charge.refunded') return refunded(env, s);
   const deal = JSON.parse(env.LINK_IDS || '{}')[s.payment_link]; if (!deal) return { ignored: true }; // one of the shop's other links
   // "test" is our own free checkout, used before opening. Stripe says no_payment_required for it.
   if (!['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(ev.type) || (s.payment_status !== 'paid' && !(deal.test && s.payment_status === 'no_payment_required'))) return { ignored: true };
@@ -232,6 +244,7 @@ async function stripe(req, env, ctx) {
     if (!p.paid) jobs.push(env.DB.prepare('UPDATE pics SET paid=1,expires=? WHERE id=?').bind(now() + 365 * DAY, id));
     jobs.push(env.DB.prepare("INSERT INTO counts(day,k,n) VALUES(?,'sales',1) ON CONFLICT(day,k) DO UPDATE SET n=n+1").bind(today()));
     if (extra) jobs.push(env.DB.prepare('INSERT INTO credits(owner,n) SELECT owner,?2 FROM pics WHERE id=?1 ON CONFLICT(owner) DO UPDATE SET n=n+?2').bind(id, extra));
+    if (extra && s.payment_intent) jobs.push(env.DB.prepare('INSERT INTO packs(intent,owner,n,extra,created) SELECT ?2,owner,?3,?4,?5 FROM pics WHERE id=?1').bind(id, String(s.payment_intent), deal.n, extra, now()));
   }
   // The payment and the unlock are saved together, once. If the file or the email then fails, we answer with an error, Stripe
   // calls again, and only the unfinished part runs.
@@ -302,7 +315,7 @@ export default {
     const env = setUp(bound); await tables(env);
     const old = (await env.DB.prepare('SELECT id FROM pics WHERE expires<? LIMIT 400').bind(now()).all()).results.map((x) => x.id);
     for (let i = 0; i < old.length; i += 20) await erase(env, old.slice(i, i + 20));
-    await env.DB.batch([env.DB.prepare('DELETE FROM pics WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM codes WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM payments WHERE created<?').bind(now() - 365 * DAY), env.DB.prepare('DELETE FROM sessions WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM counts WHERE day<?').bind(new Date(now() - 2 * DAY).toISOString().slice(0, 10))]);
+    await env.DB.batch([env.DB.prepare('DELETE FROM pics WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM codes WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM payments WHERE created<?').bind(now() - 365 * DAY), env.DB.prepare('DELETE FROM packs WHERE created<?').bind(now() - 365 * DAY), env.DB.prepare('DELETE FROM sessions WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM counts WHERE day<?').bind(new Date(now() - 2 * DAY).toISOString().slice(0, 10))]);
   },
 };
 const MARK = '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';
