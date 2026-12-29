@@ -349,6 +349,7 @@ async function route(req, env, ctx) {
     if (c === 'clip') {
       await myPic(env, me, b); const part = url.pathname.split('/')[5];
       if (M === 'POST' && part === 'again') { if (!(await clips.again(env, b))) throw new Stop(409, 'again', 'This video can’t be made again here. Write to contact@getcardflip.com and we’ll sort it out.'); return clips.view(await clips.row(env, b)); }
+      if (M === 'POST' && part === 'trial' && (await tester(req, env))) return { clip: clips.view(await clips.trial(env, b)), credit: await ledger(env) };
       if (M === 'GET' && part === 'file') return image(env, b, 'clip');
       if (M === 'GET' && part === 'frame' && (await tester(req, env))) return new Response(unb64(await clips.frame(env, b)), { headers: { 'content-type': 'image/jpeg', 'cache-control': 'no-store' } }); // our own look at what the video starts from
       if (M === 'GET' && !part) return clips.view(await clips.run(env, b)) || { status: 'none' };
