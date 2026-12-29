@@ -15,7 +15,8 @@ export const SETTINGS = {
   "CLIP_STOCK": "3",
   "CLIP_MODEL": "gemini-omni-1.2-flash",
   "CREDIT": '{"id":"dec28","cents":400}',
-  "LINK_CLIP": "",
+  "LINK_CLIP": "https://buy.stripe.com/00wcMYeoIdpmc9q6kx9ws0z",
+  "LINK_CLIP_TEST": "https://buy.stripe.com/cNicMY80ketqddu4cp9ws0A",
   "PER_VISITOR": "2",
   "PER_MEMBER": "4",
   "CODES_PER_DAY": "80",
@@ -23,6 +24,6 @@ export const SETTINGS = {
   "LINK_FIRST": "https://buy.stripe.com/28EbIUdkEfxua1i6kx9ws0w",
   "LINK_MORE": "https://buy.stripe.com/eVq8wIeoIcliehy10d9ws0y",
   "LINK_THREE": "https://buy.stripe.com/eVqdR294o0CAa1idMZ9ws0x",
-  "LINK_IDS": '{"plink_1UrnD14BxHKIdiPlgcE9janL":{"n":1,"cents":299},"plink_1UrnDB4BxHKIdiPl9Ynk3WQC":{"n":1,"cents":399},"plink_1UrnD14BxHKIdiPlw9sEto9D":{"n":3,"cents":897}}',
+  "LINK_IDS": '{"plink_1UrnD14BxHKIdiPlgcE9janL":{"n":1,"cents":299},"plink_1UrnDB4BxHKIdiPl9Ynk3WQC":{"n":1,"cents":399},"plink_1UrnD14BxHKIdiPlw9sEto9D":{"n":3,"cents":897},"plink_1UrrKb4BxHKIdiPlFfOKCT9L":{"n":1,"cents":499,"clip":true},"plink_1UrrKc4BxHKIdiPlD1oOLiNr":{"n":1,"cents":0,"clip":true,"test":true}}',
   "TESTER": "4457394041c37ffc065cee1fc6d29b03ec524451c4c9acc054258d80e6f91851"
 };
