@@ -1,7 +1,7 @@
 // Moving pet videos. A buyer pays first, then one 6-second video is made from the finished picture. Each order has two tries at most:
 // the video itself and one free remake. The money for both is set aside before the button shows, for every video that can still be sold.
 export const MOTION = {
-  earth: 'Animate this exact picture as one continuous shot. The camera is locked and never moves, zooms or cuts. The pet keeps exactly the same face, eyes, ears, coat, colors and markings throughout, and stays seated on the wooden shelf. It stares at the camera. After half a second, still staring at the camera, it slides the front paw nearest to planet Earth low behind Earth, between its own body and the globe. Keeping that paw flat against Earth, it slowly stretches the leg straight out, away from its body, and drives Earth across the wood in one continuous outward shove. Earth stays pinned to the moving paw until it clears the nearest edge of the shelf and falls. Then the paw comes back down onto the shelf. Earth drops out of the bottom of the picture. The pet stays seated. Its eyes follow Earth down, then return to the camera with one slow, unbothered blink. Realistic animal movement and weight, four legs, no talking, no text. Sound: a soft wooden rolling sound, then silence. No music, no voice.',
+  earth: 'Animate this exact picture as one continuous shot. The camera is locked and never moves, zooms or cuts. The pet keeps exactly the same face, eyes, ears, coat, colors and markings throughout, and stays seated on the wooden shelf. Anything it wears, such as a collar, stays exactly as in the picture, and no new tags, accessories or objects appear. It stares at the camera. After half a second, still staring at the camera, it slides the front paw nearest to planet Earth low behind Earth, between its own body and the globe. Keeping that paw flat against Earth, it slowly stretches the leg straight out, away from its body, and drives Earth across the wood in one continuous outward shove. Earth stays pinned to the moving paw until it clears the nearest edge of the shelf and falls. Then the paw comes back down onto the shelf. Earth drops out of the bottom of the picture. The pet stays seated. Its eyes follow Earth down, then return to the camera with one slow, unbothered blink. Realistic animal movement and weight, four legs, no talking, no text. Sound: a soft wooden rolling sound, then silence. No music, no voice.',
 };
 // Google's prices in tenths of a cent, rounded up.
 export const COST = { picture: 35, check: 1, clip: 430 };
@@ -47,7 +47,7 @@ export function clipTools({ mail, alarm, insist, linkSig, b64, unb64 }) {
 
   async function start(env, id, test) {
     // The cost is written down before the order changes, so the credit never looks bigger than it is. It's taken back when nothing was charged.
-    const cost = test === 1 ? 0 : COST.clip; if (cost) await spend(env, cost);
+    const cost = test ? 0 : COST.clip; if (cost) await spend(env, cost);
     // One caller wins this line, so a video can't be started, or paid for, twice.
     const c = await env.DB.prepare("UPDATE clips SET status='making',tries=tries+1,started=?1,job='' WHERE pic=?2 AND status='waiting' AND next<=?1 AND tries<2 RETURNING *").bind(now(), id).first(); if (!c) { if (cost) await spend(env, -cost); return; }
     // Nothing was charged: the try goes back and we come again a little later.
@@ -58,7 +58,7 @@ export function clipTools({ mail, alarm, insist, linkSig, b64, unb64 }) {
       await spend(env, -cost);
       if (f >= 3 && !c.test) await alarm(env, 'clip:' + id, 'a paid video can’t be started', `Picture ${id}, Stripe checkout ${c.pay}.\nWe keep trying for about two hours. Nobody new can buy a video while this lasts.\n\n${clean(why)}`);
     };
-    if (c.test === 1) return env.DB.prepare("UPDATE clips SET job='standin' WHERE pic=?").bind(id).run();
+    if (c.test) return env.DB.prepare("UPDATE clips SET job='standin' WHERE pic=?").bind(id).run();
     let image; try { image = await frame(env, id); } catch (e) { return later(e.message, /missing/.test(e.message)); }
     const p = await env.DB.prepare('SELECT scene FROM pics WHERE id=?').bind(id).first(); if (!MOTION[p?.scene]) return later('no motion for this scene', true);
     let r, t; try {
@@ -102,7 +102,6 @@ export function clipTools({ mail, alarm, insist, linkSig, b64, unb64 }) {
     if (!(await env.DB.prepare("UPDATE clips SET status='saving',next=? WHERE pic=? AND status='making' AND job=? RETURNING pic").bind(now(), c.pic, c.job).first())) return;
     await env.FILES.put('clip:' + c.pic, data, { expirationTtl: 365 * 86400, metadata: { type: 'video/mp4' } });
     await env.DB.prepare("UPDATE clips SET status='ready',ready=?,told=0,fails=0,next=0,note='' WHERE pic=? AND status='saving'").bind(now(), c.pic).run();
-    if (c.test === 2) await post(env, data);
     if (c.job !== 'standin') await fetch(`${base(env)}/v1beta/interactions/${encodeURIComponent(c.job)}`, { method: 'DELETE', headers: head(env) }).catch(() => {}); // we don't leave the pet's video at Google
   }
 
@@ -120,7 +119,7 @@ export function clipTools({ mail, alarm, insist, linkSig, b64, unb64 }) {
   async function run(env, id) {
     let c = await row(env, id); if (!c) return null;
     if (c.status === 'saving' && c.next < now() - 3 * MIN) await env.DB.prepare("UPDATE clips SET status='making' WHERE pic=? AND status='saving' AND next=?").bind(id, c.next).run();
-    if (c.status === 'waiting' && c.next <= now()) await start(env, id, c.test); else if (c.status === 'making') await check(env, c);
+    if (c.status === 'waiting' && c.next <= now()) await start(env, id, !!c.test); else if (c.status === 'making') await check(env, c);
     c = await row(env, id); if (!c.told && (c.status === 'ready' || c.status === 'failed')) { await tell(env, c); c = await row(env, id); }
     return c;
   }
@@ -135,14 +134,7 @@ export function clipTools({ mail, alarm, insist, linkSig, b64, unb64 }) {
     const c = await env.DB.prepare("UPDATE clips SET status='waiting',again=1,fails=0,next=0,told=0 WHERE pic=? AND status='ready' AND tries<2 AND ready>? RETURNING pic").bind(id, now() - KEEP).first();
     if (c) await run(env, id); return !!c;
   }
-  // Our own one paid test: the real maker, one try only, not counted as a sale. The file is emailed to our inbox.
-  async function trial(env, id) {
-    if (!(await env.DB.prepare("INSERT OR IGNORE INTO settings(k,v) VALUES('trial:dog2','1') RETURNING k").first())) return null;
-    await env.DB.prepare("INSERT INTO clips(pic,pay,status,tries,note,test,created) VALUES(?1,'trial','waiting',1,'',2,?2) ON CONFLICT(pic) DO UPDATE SET status='waiting',tries=1,fails=0,next=0,told=0,note='' WHERE test=2").bind(id, now()).run();
-    return run(env, id);
-  }
-  const post = (env, data) => fetch(`${env.RESEND_BASE || 'https://api.resend.com'}/emails`, { method: 'POST', headers: { authorization: 'Bearer ' + env.RESEND_KEY, 'content-type': 'application/json' }, body: JSON.stringify({ from: env.MAIL_FROM, to: ['contact@getcardflip.com'], subject: 'TEST, moving dog video', text: 'Our own test video.', attachments: [{ filename: 'dog-test.mp4', content: b64(data) }] }) }).then((r) => console.log('trial mail', r.status)).catch(() => {});
   // What the buyer's page may know.
   const view = (c) => (c ? { status: c.status, slow: c.fails > 0 || (c.status === 'making' && now() - c.started > 5 * MIN), has: !!c.ready, again: c.status === 'ready' && c.tries < 2 && c.ready > now() - KEEP } : null);
-  return { run, runAll, trial, again, view, row, frame };
+  return { run, runAll, again, view, row, frame };
 }

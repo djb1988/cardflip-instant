@@ -12,7 +12,7 @@ export const SETTINGS = {
   "PER_SALE": "20",
   "CLIPS": "no",
   "CLIP_SCENE": "earth",
-  "CLIP_STOCK": "3",
+  "CLIP_STOCK": "2",
   "CLIP_MODEL": "gemini-omni-1.2-flash",
   "CREDIT": '{"id":"dec28","cents":400}',
   "LINK_CLIP": "https://buy.stripe.com/00wcMYeoIdpmc9q6kx9ws0z",
