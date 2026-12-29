@@ -10,7 +10,7 @@ export const SETTINGS = {
   "IMAGES_PER_DAY": "30",
   "GOOGLE_PER_DAY": "15",
   "PER_SALE": "20",
-  "CLIPS": "no",
+  "CLIPS": "yes",
   "CLIP_SCENE": "earth",
   "CLIP_STOCK": "2",
   "CLIP_MODEL": "gemini-omni-1.2-flash",
