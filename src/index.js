@@ -30,7 +30,13 @@ async function take(env, k, limit, n = 1) {
 const giveBack = (env, k) => env.DB.prepare('UPDATE counts SET n=MAX(n-1,0) WHERE day=? AND k=?').bind(today(), k).run();
 
 // Tells the shop by email when something breaks, once a day for each kind.
-async function alarm(env, key, subject, text) { try { if (await take(env, 'alarm:' + key, 1)) await mail(env, 'contact@getcardflip.com', 'CHECK: ' + subject, text); } catch (e) { console.log('alarm', String(e).slice(0, 200)); } }
+// If the email doesn't go out, the next check may try again.
+async function alarm(env, key, subject, text) {
+  try {
+    if (!(await take(env, 'alarm:' + key, 1))) return;
+    if (!(await mail(env, 'contact@getcardflip.com', 'CHECK: ' + subject, text).catch(() => false))) await env.DB.prepare('DELETE FROM counts WHERE day=? AND k=?').bind(today(), 'alarm:' + key).run();
+  } catch (e) { console.log('alarm', String(e).slice(0, 200)); }
+}
 // Every sale pays for more free pictures that day, up to a fixed top.
 const grown = async (env, base) => Math.min(+base + +(env.PER_SALE || 0) * (await used(env, 'sales')), Math.max(+base, 100));
 
@@ -88,7 +94,7 @@ async function drawBackup(env, scene, photo) {
 async function drawGoogle(env, scene, photo) {
   // Credit that paid videos may need is never spent on ordinary pictures. Those move to the free back-up maker first.
   const { spare } = await ledger(env); if (spare < 500) await alarm(env, 'credit', 'the Google credit is getting low', `About $${(Math.max(0, spare) / 1000).toFixed(2)} is left for ordinary pictures, on top of what paid videos may need. When it’s gone, the free back-up maker takes over and its pictures are weaker. To add credit: Google AI Studio, Billing.`);
-  if (spare < COST.picture + 10) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
+  if (spare < 150) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
   if (!(env.buyer ? await take(env, 'google-paid', 60) : await take(env, 'google', await grown(env, env.GOOGLE_PER_DAY || 1e6)))) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
   const parts = await google(env, env.IMAGE_MODEL, [{ text: promptFor(scene) }, { inlineData: { mimeType: photo.type, data: photo.data } }], { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:4' } });
   const p = parts.find((x) => x.inlineData?.data && !x.thought); if (!p) return null;
@@ -272,11 +278,14 @@ async function stripe(req, env, ctx) {
     else if (c.status === 'failed' && !c.tries) await alarm(env, 'clipfail:' + id, 'a video was bought for a scene that has none', `Stripe checkout ${s.id}, picture ${id}, ${c.note}. Refund the $4.99 in Stripe. The buyer keeps the finished picture.`);
     else ctx.waitUntil(clips.run(env, id).catch((e) => console.log('clip', String(e).slice(0, 300))));
   }
-  let told = true; const more = first?.paid ? deal.n : deal.n - 1;
+  // Only one of two identical messages from Stripe sends the email. An order left at 2 raises the ten-minute alarm.
+  if (!(await env.DB.prepare('UPDATE payments SET sent=2 WHERE id=? AND sent=0 RETURNING id').bind(s.id).first())) return { repeat: true };
+  let told = true; try { const more = first?.paid ? deal.n : deal.n - 1;
   if (p && !short && (await keepLonger(env, id))) {
     if (email) told = await mail(env, email, deal.clip ? 'Your Cardflip picture is ready, and your video is next' : 'Your Cardflip picture is ready', `Thank you! ${deal.clip ? 'Your moving video is being made. It usually takes about two minutes, and we email it to you when it’s done.\n\n' : ''}Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${more ? `You also have ${more} more ${more === 1 ? 'picture' : 'pictures'} to use on getcardflip.com, in the same browser, or after you log in there with this email address.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
   } else told = await mail(env, 'contact@getcardflip.com', 'PAID, NEEDS A PERSON: instant picture', `Stripe checkout ${s.id} was paid, but the picture or the amount didn’t match.\nReference: ${id.slice(0, 60)}\nLook it up in Stripe, then send the picture or refund it.`);
   if (!told) throw new Stop(502, 'mail', 'email not sent yet');
+  } catch (e) { await env.DB.prepare('UPDATE payments SET sent=0 WHERE id=? AND sent=2').bind(s.id).run(); throw e; }
   await env.DB.prepare('UPDATE payments SET sent=1 WHERE id=?').bind(s.id).run();
   if (p && !short && !deal.test) await mail(env, 'contact@getcardflip.com', `SOLD: ${deal.clip ? 'a moving video' : deal.n === 1 ? 'one instant picture' : deal.n + ' instant pictures'}, $${(s.amount_total / 100).toFixed(2)}`, `The watermark is off and the buyer’s email went out.${deal.clip ? ' The video is being made. You only hear about it again if it fails.' : ''}\nScene: ${p.scene}\nStripe checkout: ${s.id}\nReference: ${id}`).catch(() => {});
   return { ok: true };
@@ -287,7 +296,7 @@ async function checkOrders(env) {
   const rows = (await env.DB.prepare("SELECT y.id,y.pic,y.sent,y.result,y.created,p.id AS there,p.paid FROM payments y LEFT JOIN pics p ON p.id=y.pic WHERE y.created>? AND y.created<?").bind(now() - 3 * DAY, now() - +(env.ORDER_WAIT || 3e5)).all()).results;
   const bad = [];
   for (const y of rows) {
-    if (!y.sent) bad.push([y, 'the buyer’s email has not gone out']);
+    if (y.sent !== 1) bad.push([y, 'the buyer’s email has not gone out']);
     else if (y.result !== 'NEEDS A PERSON' && y.there && !y.paid) bad.push([y, 'the watermark is still on']);
     else if (y.result === 'unlocked' && y.there && y.created > now() - 15e5 && !(await env.FILES.list({ prefix: 'full:' + y.pic, limit: 1 })).keys.length) bad.push([y, 'the finished picture is missing']);
   }
@@ -299,7 +308,7 @@ async function route(req, env, ctx) {
   const url = new URL(req.url), [, , a, b, c] = url.pathname.split('/'), M = req.method;
   if (!url.pathname.startsWith('/api/')) return M === 'GET' ? Response.redirect(env.SITE + url.pathname, 302) : new Response(null, { status: 404 });
   if (a === 'stripe' && M === 'POST') return stripe(req, env, ctx);
-  if (a === 'health') return { ok: true, open: env.OPEN === 'yes', google: !!env.GOOGLE_AI_KEY, mail: !!env.RESEND_KEY, stripe: !!env.STRIPE_WEBHOOK_SECRET, videos: (await ledger(env)).selling, orders_stuck: (await env.DB.prepare('SELECT COUNT(*) n FROM payments WHERE sent=0 AND created<?').bind(now() - 3e5).first()).n };
+  if (a === 'health') return { ok: true, open: env.OPEN === 'yes', google: !!env.GOOGLE_AI_KEY, mail: !!env.RESEND_KEY, stripe: !!env.STRIPE_WEBHOOK_SECRET, videos: (await ledger(env)).selling, orders_stuck: (await env.DB.prepare('SELECT COUNT(*) n FROM payments WHERE sent<>1 AND created<?').bind(now() - 3e5).first()).n };
   if (a === 'shared' && M === 'GET') { if (!/^[a-f0-9]{32}$/.test(b || '') || !same(String(c || ''), await linkSig(env, b))) throw new Stop(404, 'gone', 'That link isn’t right.'); const p = await env.DB.prepare('SELECT paid FROM pics WHERE id=?').bind(b).first(); if (!p?.paid) throw new Stop(404, 'gone', 'We can’t find that picture.'); return image(env, b, url.pathname.endsWith('/clip') ? 'clip' : 'full'); }
   if (a === 'code' && M === 'POST') { if (env.OPEN !== 'yes' && !(await tester(req, env))) throw new Stop(503, 'closed', 'Log in isn’t open yet.'); return sendCode(req, env); }
   if (a === 'login' && M === 'POST') return login(req, env);
