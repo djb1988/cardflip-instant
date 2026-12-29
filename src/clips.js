@@ -17,14 +17,20 @@ export async function ledger(env) {
   const { id, cents } = JSON.parse(env.CREDIT || '{"id":"none","cents":0}');
   const [a, b, c] = await env.DB.batch([env.DB.prepare('SELECT v FROM settings WHERE k=?').bind('spent:' + id), env.DB.prepare('SELECT status,tries,ready FROM clips WHERE test=0'), env.DB.prepare("SELECT v FROM settings WHERE k='clips_paused'")]);
   const left = cents * 10 - +(a.results[0]?.v || 0), rows = b.results, sold = rows.length, stock = +(env.CLIP_STOCK || 0);
-  const owed = sum(rows.map((r) => (r.status === 'deleted' || r.status === 'refunded' || (r.ready && r.ready < now() - KEEP) ? 0 : Math.max(0, 2 - r.tries) * COST.clip)));
+  const owed = sum(rows.map((r) => (r.status === 'deleted' || r.status === 'refunded' || (r.status === 'ready' && r.ready < now() - KEEP) ? 0 : Math.max(0, 2 - r.tries) * COST.clip)));
   const unsold = Math.max(0, stock - sold) * 2 * COST.clip, paused = +(c.results[0]?.v || 0) > now();
   return { left, owed, sold, unsold, paused, spare: left - owed - unsold, selling: env.CLIPS === 'yes' && env.OPEN === 'yes' && !!env.LINK_CLIP && !!env.STRIPE_WEBHOOK_SECRET && !paused && sold < stock && left - owed - unsold >= 0 };
+}
+// Books the cost of an ordinary picture or check before Google is asked, so requests that arrive together can't all use the same credit.
+export async function book(env, mils, floor) {
+  await spend(env, mils); const { spare } = await ledger(env);
+  if (spare >= floor) return true;
+  await spend(env, -mils); return false;
 }
 // Google said no, so nobody should be able to buy a video for the next half hour.
 export const pause = (env) => env.DB.prepare("INSERT INTO settings(k,v) VALUES('clips_paused',?1) ON CONFLICT(k) DO UPDATE SET v=?1").bind(String(now() + 30 * MIN)).run();
 
-export function clipTools({ mail, alarm, linkSig, b64, unb64 }) {
+export function clipTools({ mail, alarm, insist, linkSig, b64, unb64 }) {
   const row = (env, id) => env.DB.prepare('SELECT * FROM clips WHERE pic=?').bind(id).first();
   const head = (env) => ({ 'content-type': 'application/json', 'x-goog-api-key': env.GOOGLE_AI_KEY || '' });
   const base = (env) => env.GOOGLE_BASE || 'https://generativelanguage.googleapis.com';
@@ -74,9 +80,9 @@ export function clipTools({ mail, alarm, linkSig, b64, unb64 }) {
   async function failed(env, id, why) {
     const c = await env.DB.prepare("UPDATE clips SET status='failed',told=0,note=? WHERE pic=? AND status IN ('waiting','making','saving') RETURNING *").bind(clean(why), id).first(); if (c) await cry(env, c);
   }
-  // Repeats once a day for three days, or until the order is refunded, so one lost email can't hide a failed order.
+  // Goes out on three different days, or until the order is refunded, however long our own mail is down.
   async function cry(env, c) {
-    if (!c.test) await alarm(env, 'clipfail:' + c.pic, 'a paid video couldn’t be made', `Picture ${c.pic}, Stripe checkout ${c.pay}, buyer ${c.email || 'unknown'}.\nWhat went wrong: ${c.note}\n\nThe buyer keeps the finished picture and was told that a person writes within a day. Make the video by hand, or refund the $4.99 in full in Stripe.`);
+    if (!c.test) await insist(env, 'clipfail:' + c.pic, 'a paid video couldn’t be made', `Picture ${c.pic}, Stripe checkout ${c.pay}, buyer ${c.email || 'unknown'}.\nWhat went wrong: ${c.note}\n\nThe buyer keeps the finished picture and was told that a person writes within a day. Make the video by hand, or refund the $4.99 in full in Stripe.`);
   }
 
   async function check(env, c) {
@@ -122,7 +128,7 @@ export function clipTools({ mail, alarm, linkSig, b64, unb64 }) {
     const rows = (await env.DB.prepare("SELECT pic FROM clips WHERE status IN ('waiting','making','saving') OR (told=0 AND status IN ('ready','failed')) LIMIT 10").all()).results;
     for (const { pic } of rows) { try { await run(env, pic); } catch (e) { console.log('clip', String(e).slice(0, 300)); } }
     for (const c of (await env.DB.prepare("SELECT pic,pay,status,note FROM clips WHERE test=0 AND status IN ('waiting','making','saving') AND ((again=0 AND created<?1) OR (again=1 AND started<?1))").bind(now() - 30 * MIN).all()).results) await alarm(env, 'cliplate:' + c.pic, 'a paid video isn’t finished after half an hour', `Picture ${c.pic}, Stripe checkout ${c.pay}, now “${c.status}”. ${c.note}`);
-    for (const c of (await env.DB.prepare("SELECT * FROM clips WHERE test=0 AND status='failed' AND MAX(created,started)>?").bind(now() - 3 * 86400e3).all()).results) await cry(env, c);
+    for (const c of (await env.DB.prepare("SELECT * FROM clips WHERE test=0 AND status='failed' AND MAX(created,started)>?").bind(now() - 60 * 86400e3).all()).results) await cry(env, c);
   }
   async function again(env, id) {
     const c = await env.DB.prepare("UPDATE clips SET status='waiting',again=1,fails=0,next=0,told=0 WHERE pic=? AND status='ready' AND tries<2 AND ready>? RETURNING pic").bind(id, now() - KEEP).first();

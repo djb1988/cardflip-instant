@@ -1,7 +1,7 @@
 import { SCENES, promptFor } from './scenes.js';
 import { SETTINGS } from './settings.js';
 import { TABLES } from './tables.js';
-import { clipTools, ledger, spend, pause, COST } from './clips.js';
+import { clipTools, ledger, spend, book, pause, COST } from './clips.js';
 
 const DAY = 86400e3, enc = new TextEncoder();
 const now = () => Date.now(), today = () => new Date().toISOString().slice(0, 10);
@@ -33,9 +33,16 @@ const giveBack = (env, k) => env.DB.prepare('UPDATE counts SET n=MAX(n-1,0) WHER
 // If the email doesn't go out, the next check may try again.
 async function alarm(env, key, subject, text) {
   try {
-    if (!(await take(env, 'alarm:' + key, 1))) return;
+    if (!(await take(env, 'alarm:' + key, 1))) return false;
     if (!(await mail(env, 'contact@getcardflip.com', 'CHECK: ' + subject, text).catch(() => false))) await env.DB.prepare('DELETE FROM counts WHERE day=? AND k=?').bind(today(), 'alarm:' + key).run();
+    else return true;
   } catch (e) { console.log('alarm', String(e).slice(0, 200)); }
+  return false;
+}
+// For a buyer who may be without what they paid for: the clock keeps calling this until three emails, on three days, really went out.
+async function insist(env, key, subject, text) {
+  const k = 'alarmed:' + key; if (+((await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind(k).first())?.v || 0) >= 3) return;
+  if (await alarm(env, key, subject, text)) await env.DB.prepare("INSERT INTO settings(k,v) VALUES(?1,'1') ON CONFLICT(k) DO UPDATE SET v=CAST(CAST(v AS INTEGER)+1 AS TEXT)").bind(k).run();
 }
 // Every sale pays for more free pictures that day, up to a fixed top.
 const grown = async (env, base) => Math.min(+base + +(env.PER_SALE || 0) * (await used(env, 'sales')), Math.max(+base, 100));
@@ -56,12 +63,13 @@ async function ipKey(req, env) { return 'ip:' + (await hmac(await secret(env), t
 function network(ip) { if (!ip.includes(':') || ip.includes('.')) return ip; const [a, b] = ip.toLowerCase().split('::'), h = a ? a.split(':') : [], t = b ? b.split(':') : []; if (b !== undefined) while (h.length + t.length < 8) h.push('0'); return [...h, ...t].slice(0, 4).map((x) => x.replace(/^0+(?=.)/, '')).join(':'); }
 
 async function google(env, model, parts, config) {
+  const cost = model === env.IMAGE_MODEL ? COST.picture : COST.check;
+  if (!(await book(env, cost, model === env.IMAGE_MODEL ? 115 : 5))) { const e = new Stop(503, 'full', 'Today’s free pictures are all taken. ' + BY_HAND); e.why = 'Google daily cap'; throw e; }
   const r = await fetch(`${env.GOOGLE_BASE || 'https://generativelanguage.googleapis.com'}/v1beta/models/${model}:generateContent`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GOOGLE_AI_KEY || '' },
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: config }), signal: AbortSignal.timeout(70000),
   });
-  if (!r.ok) { const why = `${model} ${r.status} ${(await r.text()).slice(0, 700).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ')}`; console.log('google', why); const e = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); e.why = `[key kind: ${kind(env.GOOGLE_AI_KEY)}, ${env.GOOGLE_AI_KEY.length} long; mail key kind: ${kind(env.RESEND_KEY)}, ${env.RESEND_KEY.length} long] ` + why; throw e; }
-  await spend(env, model === env.IMAGE_MODEL ? COST.picture : COST.check).catch(() => {});
+  if (!r.ok) { await spend(env, -cost).catch(() => {}); const why = `${model} ${r.status} ${(await r.text()).slice(0, 700).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ')}`; console.log('google', why); const e = new Stop(503, 'busy', 'Our picture maker is taking a break. ' + BY_HAND); e.why = `[key kind: ${kind(env.GOOGLE_AI_KEY)}, ${env.GOOGLE_AI_KEY.length} long; mail key kind: ${kind(env.RESEND_KEY)}, ${env.RESEND_KEY.length} long] ` + why; throw e; }
   return (await r.json()).candidates?.[0]?.content?.parts || [];
 }
 // The back-up: Cloudflare's own models, used when Google can't answer. They run in the account's free daily allowance.
@@ -230,7 +238,7 @@ async function unlock(env, me, id) {
   return { ok: true };
 }
 const linkSig = async (env, id) => (await hmac(await secret(env), 'download:' + id)).slice(0, 40);
-const clips = clipTools({ mail, alarm, linkSig, b64, unb64 });
+const clips = clipTools({ mail, alarm, insist, linkSig, b64, unb64 });
 
 // A refund takes back the pictures from that purchase that weren't used yet. Finished ones stay. A part refund takes back its share.
 // When one finished picture went wrong and the buyer keeps the rest, put keep_unused = yes on the Stripe charge before refunding it.
@@ -272,9 +280,9 @@ async function stripe(req, env, ctx) {
     const old = await env.DB.prepare('SELECT result,sent FROM payments WHERE id=?').bind(s.id).first(); if (old?.sent) return { repeat: true };
     first = { ...p, paid: old.result === 'credited' ? 1 : 0 };
   }
-  if (deal.clip && p && !short) {
+  let twice = false; if (deal.clip && p && !short) {
     const c = await clips.row(env, id);
-    if (c?.pay !== s.id) await alarm(env, 'cliptwice:' + s.id, 'someone paid twice for one video', `Stripe checkout ${s.id}, picture ${id}. The video was already ordered with checkout ${c?.pay}. Refund the second $4.99 in Stripe.`);
+    if (c?.pay !== s.id) { twice = true; await paidTwice(env, s.id, id); }
     else if (c.status === 'failed' && !c.tries) await alarm(env, 'clipfail:' + id, 'a video was bought for a scene that has none', `Stripe checkout ${s.id}, picture ${id}, ${c.note}. Refund the $4.99 in Stripe. The buyer keeps the finished picture.`);
     else ctx.waitUntil(clips.run(env, id).catch((e) => console.log('clip', String(e).slice(0, 300))));
   }
@@ -282,7 +290,7 @@ async function stripe(req, env, ctx) {
   if (!(await env.DB.prepare('UPDATE payments SET sent=2 WHERE id=? AND sent=0 RETURNING id').bind(s.id).first())) return { repeat: true };
   let told = true; try { const more = first?.paid ? deal.n : deal.n - 1;
   if (p && !short && (await keepLonger(env, id))) {
-    if (email) told = await mail(env, email, deal.clip ? 'Your Cardflip picture is ready, and your video is next' : 'Your Cardflip picture is ready', `Thank you! ${deal.clip ? 'Your moving video is being made. It usually takes about two minutes, and we email it to you when it’s done.\n\n' : ''}Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${more ? `You also have ${more} more ${more === 1 ? 'picture' : 'pictures'} to use on getcardflip.com, in the same browser, or after you log in there with this email address.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
+    if (email) told = await mail(env, email, twice ? 'You paid twice for the same Cardflip video' : deal.clip ? 'Your Cardflip picture is ready, and your video is next' : 'Your Cardflip picture is ready', `Thank you! ${twice ? 'This video was already ordered, so we got a second payment for it. A person will write to you within a day about the refund. You don’t need to do anything.\n\n' : deal.clip ? 'Your moving video is being made. It usually takes about two minutes, and we email it to you when it’s done.\n\n' : ''}Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${more ? `You also have ${more} more ${more === 1 ? 'picture' : 'pictures'} to use on getcardflip.com, in the same browser, or after you log in there with this email address.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
   } else told = await mail(env, 'contact@getcardflip.com', 'PAID, NEEDS A PERSON: instant picture', `Stripe checkout ${s.id} was paid, but the picture or the amount didn’t match.\nReference: ${id.slice(0, 60)}\nLook it up in Stripe, then send the picture or refund it.`);
   if (!told) throw new Stop(502, 'mail', 'email not sent yet');
   } catch (e) { await env.DB.prepare('UPDATE payments SET sent=0 WHERE id=? AND sent=2').bind(s.id).run(); throw e; }
@@ -291,16 +299,19 @@ async function stripe(req, env, ctx) {
   return { ok: true };
 }
 
-// Every ten minutes: any payment from the last three days whose picture is still locked, missing, or whose email never went out.
+const paidTwice = (env, checkout, pic) => insist(env, 'cliptwice:' + checkout, 'someone paid twice for one video', `Stripe checkout ${checkout}, picture ${pic}. The video was already ordered with another checkout. Refund this second $4.99 in Stripe.`);
+
+// Every ten minutes: any payment from the last 60 days whose picture is still locked, missing, or whose email never went out.
 async function checkOrders(env) {
-  const rows = (await env.DB.prepare("SELECT y.id,y.pic,y.sent,y.result,y.created,p.id AS there,p.paid FROM payments y LEFT JOIN pics p ON p.id=y.pic WHERE y.created>? AND y.created<?").bind(now() - 3 * DAY, now() - +(env.ORDER_WAIT || 3e5)).all()).results;
-  const bad = [];
+  const rows = (await env.DB.prepare("SELECT y.id,y.pic,y.link,y.sent,y.result,y.created,p.id AS there,p.paid,c.pay AS clip FROM payments y LEFT JOIN pics p ON p.id=y.pic LEFT JOIN clips c ON c.pic=y.pic WHERE y.created>? AND y.created<?").bind(now() - 60 * DAY, now() - +(env.ORDER_WAIT || 3e5)).all()).results;
+  const bad = [], links = JSON.parse(env.LINK_IDS || '{}');
   for (const y of rows) {
+    if (links[y.link]?.clip && y.result !== 'NEEDS A PERSON' && y.clip !== y.id) await paidTwice(env, y.id, y.pic);
     if (y.sent !== 1) bad.push([y, 'the buyer’s email has not gone out']);
     else if (y.result !== 'NEEDS A PERSON' && y.there && !y.paid) bad.push([y, 'the watermark is still on']);
     else if (y.result === 'unlocked' && y.there && y.created > now() - 15e5 && !(await env.FILES.list({ prefix: 'full:' + y.pic, limit: 1 })).keys.length) bad.push([y, 'the finished picture is missing']);
   }
-  for (const [y, why] of bad) await alarm(env, 'order:' + y.id, 'a paid order didn’t finish, ' + why, `Stripe checkout ${y.id}\nPicture ${y.pic}\nWhat is wrong: ${why}.\n\nFind the buyer in Stripe by that checkout. Send them their picture, or refund them in Stripe.`);
+  for (const [y, why] of bad) await insist(env, 'order:' + y.id, 'a paid order didn’t finish, ' + why, `Stripe checkout ${y.id}\nPicture ${y.pic}\nWhat is wrong: ${why}.\n\nFind the buyer in Stripe by that checkout. Send them their picture, or refund them in Stripe.`);
   return bad.length;
 }
 
