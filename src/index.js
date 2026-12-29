@@ -166,42 +166,8 @@ async function me_(env, me, test) {
   return { email: me.user?.email || null, credits: c, pics, open: env.OPEN === 'yes' || test, offer: { link: pay ? ((test && env.LINK_TEST) || (first ? env.LINK_FIRST : env.LINK_MORE)) : '', price: first ? '$2.99' : '$3.99', three: pay ? env.LINK_THREE : '' } };
 }
 
-const CLIP = 'Animate this exact picture as one continuous shot. The camera is locked and never moves, zooms or cuts. The big fluffy cat keeps the same face, eyes, fur pattern, white chest and white paws throughout, and stays seated on the wooden shelf. It holds a grumpy stare at the camera for one second. Then, still staring at the camera, it puts its raised paw down, and with the front paw nearest to planet Earth it gives Earth one slow, deliberate push. Earth wobbles, rolls over the front edge of the shelf and drops out of the bottom of the picture. The cat stays seated. Its eyes follow Earth down, then return to the camera with one slow, unbothered blink. Realistic cat movement and weight, four legs, no talking, no text. Sound: a soft wooden rolling sound, then silence. No music, no voice.';
-async function clip(req, env, M) {
-  const key = 'clip-test-1', base = env.GOOGLE_BASE || 'https://generativelanguage.googleapis.com', head = { 'content-type': 'application/json', 'x-goog-api-key': env.GOOGLE_AI_KEY || '' };
-  const clean = (t) => String(t).slice(0, 900).replace(/AIza[\w-]+|AQ\.[\w.-]+/g, '(key)').replace(/\s+/g, ' ');
-  const save = (v) => env.DB.prepare('UPDATE settings SET v=? WHERE k=?').bind(JSON.stringify(v), key).run();
-  const row = await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind(key).first(), was = row && JSON.parse(row.v);
-  if (M === 'POST') {
-    if (was) return was;
-    const b = await req.json(); if (!/^[A-Za-z0-9+/=]{1000,3000000}$/.test(b.image || '')) throw new Stop(400, 'photo', 'No picture came.');
-    const started = now(), got = await env.DB.prepare('INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)').bind(key, JSON.stringify({ status: 'starting', started })).run();
-    if (!got.meta.changes) throw new Stop(409, 'ran', 'The test already ran.');
-    const r = await fetch(`${base}/v1beta/interactions`, { method: 'POST', headers: head, body: JSON.stringify({ model: 'gemini-omni-1.2-flash', input: [{ type: 'image', data: b.image, mime_type: 'image/jpeg' }, { type: 'text', text: CLIP }], generation_config: { video_config: { task: 'image_to_video' } }, response_format: { type: 'video', duration: '6s', aspect_ratio: '9:16', resolution: '720p' }, background: b.background !== false, store: true }) });
-    const t = await r.text();
-    // A refused request costs nothing, so the lock opens again. Anything else keeps it shut.
-    if (r.status >= 400 && r.status < 500) { await env.DB.prepare('DELETE FROM settings WHERE k=?').bind(key).run(); const e = new Stop(502, 'google', 'Google refused the test.'); e.why = `${r.status} ${clean(t)}`; throw e; }
-    let j = {}; try { j = JSON.parse(t); } catch { /* kept below */ }
-    const v = { status: r.ok ? j.status || 'unknown' : 'error ' + r.status, id: j.id || '', started, note: j.id ? '' : clean(t) }; await save(v);
-    return j.status === 'completed' ? finish(j, v) : v;
-  }
-  if (!was) return { status: 'not started' };
-  if (!was.id || was.sent) return was;
-  const r = await fetch(`${base}/v1beta/interactions/${encodeURIComponent(was.id)}`, { headers: head });
-  if (!r.ok) return { ...was, note: `${r.status} ${clean(await r.text())}` };
-  const j = await r.json(); if (j.status !== 'completed') { const v = { ...was, status: j.status, note: j.error ? clean(JSON.stringify(j.error)) : '' }; await save(v); return v; }
-  return finish(j, was);
-  async function finish(j, v) {
-    const c = (j.steps || j.outputs || []).flatMap((s) => s.content || [s]).find((x) => x?.type === 'video'); let data = c?.data || '';
-    if (!data && c?.uri) { const u = new URL(c.uri); if (u.hostname !== new URL(base).hostname) return { ...v, note: 'video is somewhere else' }; if (!u.pathname.endsWith(':download')) u.pathname += ':download'; u.searchParams.set('alt', 'media'); const f = await fetch(u, { headers: { 'x-goog-api-key': env.GOOGLE_AI_KEY } }); if (!f.ok) return { ...v, status: 'completed', note: `file ${f.status}` }; data = b64(await f.arrayBuffer()); }
-    if (!data) { const n = { ...v, status: 'completed', note: 'no video: ' + clean(JSON.stringify(j)) }; await save(n); return n; }
-    const n = { ...v, status: 'completed', done: v.done || now(), usage: j.usage || null };
-    n.seconds = Math.round((n.done - n.started) / 1000);
-    n.sent = await mail(env, 'contact@getcardflip.com', 'TEST, moving pet video', `Our own test video. ${n.seconds} seconds from start to finish.\n\n${JSON.stringify(n.usage)}`, [{ filename: 'moving-pet-test.mp4', content: data }]); await save(n); return n;
-  }
-}
-async function mail(env, to, subject, text, attachments) {
-  const r = await fetch(`${env.RESEND_BASE || 'https://api.resend.com'}/emails`, { method: 'POST', headers: { authorization: 'Bearer ' + (env.RESEND_KEY || ''), 'content-type': 'application/json' }, body: JSON.stringify({ from: env.MAIL_FROM, to: [to], reply_to: 'contact@getcardflip.com', subject, text, attachments }) });
+async function mail(env, to, subject, text) {
+  const r = await fetch(`${env.RESEND_BASE || 'https://api.resend.com'}/emails`, { method: 'POST', headers: { authorization: 'Bearer ' + (env.RESEND_KEY || ''), 'content-type': 'application/json' }, body: JSON.stringify({ from: env.MAIL_FROM, to: [to], reply_to: 'contact@getcardflip.com', subject, text }) });
   if (!r.ok) console.log('mail', r.status, (await r.text()).slice(0, 200)); return r.ok;
 }
 const cleanEmail = (s) => { const e = String(s || '').trim().toLowerCase(); if (e.length > 200 || !/^[^@\s,;<>"]+@[^@\s,;<>"]+\.[a-z]{2,}$/.test(e)) throw new Stop(400, 'email', 'That email address doesn’t look right.'); return e; };
@@ -324,8 +290,6 @@ async function route(req, env, ctx) {
   if (a === 'code' && M === 'POST') { if (env.OPEN !== 'yes' && !(await tester(req, env))) throw new Stop(503, 'closed', 'Log in isn’t open yet.'); return sendCode(req, env); }
   if (a === 'login' && M === 'POST') return login(req, env);
   if (a === 'make' && M === 'POST') return make(req, env);
-  // One private test of a pet video that really moves. Needs the test key, and the lock lets it run a single time, so it can't spend twice.
-  if (a === 'clip') { if (!(await tester(req, env))) throw new Stop(404, 'none', 'Nothing here.'); return clip(req, env, M); }
   // Our own answers to customers, sent as Cardflip. Needs the private test key, and a copy goes to the shop's inbox.
   if (a === 'reply' && M === 'POST') {
     if (!(await tester(req, env))) throw new Stop(404, 'none', 'Nothing here.');
