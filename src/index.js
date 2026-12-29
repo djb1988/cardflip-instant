@@ -213,12 +213,17 @@ async function unlock(env, me, id) {
   if (!(await keepLonger(env, id))) throw new Stop(404, 'gone', 'That picture isn’t stored any more. Your paid picture is still there to use.');
   const c = await env.DB.prepare('UPDATE credits SET n=n-1 WHERE owner=(SELECT owner FROM credits WHERE owner IN (?,?) AND n>0 LIMIT 1) RETURNING n').bind(me.owner, me.visitor || '-').first();
   if (!c) throw new Stop(402, 'pay', 'There’s no paid picture left to use.');
-  await env.DB.prepare('UPDATE pics SET paid=1,expires=? WHERE id=?').bind(now() + 365 * DAY, id).run(); return { ok: true };
+  // Pressed twice at the same moment: only one press may use up a paid picture.
+  const done = await env.DB.prepare('UPDATE pics SET paid=1,expires=? WHERE id=? AND paid=0 RETURNING id').bind(now() + 365 * DAY, id).first();
+  if (!done) await env.DB.prepare('INSERT INTO credits(owner,n) VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET n=n+1').bind(me.owner).run();
+  return { ok: true };
 }
 const linkSig = async (env, id) => (await hmac(await secret(env), 'download:' + id)).slice(0, 40);
 
 // A refund takes back the pictures from that purchase that weren't used yet. Finished ones stay. A part refund takes back its share.
+// When one finished picture went wrong and the buyer keeps the rest, put keep_unused = yes on the Stripe charge before refunding it.
 async function refunded(env, s) {
+  if (s.metadata?.keep_unused === 'yes') return { kept: true };
   const p = s.payment_intent ? await env.DB.prepare('SELECT * FROM packs WHERE intent=?').bind(String(s.payment_intent)).first() : null; if (!p || !(s.amount > 0)) return { ignored: true };
   const back = Math.min(p.extra, Math.floor((p.n * (s.amount_refunded || 0)) / s.amount + 0.01)), take = back - p.undone; if (take <= 0) return { repeat: true };
   await env.DB.batch([
@@ -253,20 +258,34 @@ async function stripe(req, env, ctx) {
     const old = await env.DB.prepare('SELECT result,sent FROM payments WHERE id=?').bind(s.id).first(); if (old?.sent) return { repeat: true };
     first = { ...p, paid: old.result === 'credited' ? 1 : 0 };
   }
-  let told = true;
+  let told = true; const more = first?.paid ? deal.n : deal.n - 1;
   if (p && !short && (await keepLonger(env, id))) {
-    if (email) told = await mail(env, email, 'Your Cardflip picture is ready', `Thank you! Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${deal.n > 1 ? `You also have ${first.paid ? deal.n : deal.n - 1} more pictures to use on getcardflip.com, in the same browser, or after you log in there with this email address.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
+    if (email) told = await mail(env, email, 'Your Cardflip picture is ready', `Thank you! Here is your finished picture, without the watermark:\n${env.SITE}/instant/#get=${id}.${await linkSig(env, id)}\n\nThe link is private and works for a year. ${more ? `You also have ${more} more ${more === 1 ? 'picture' : 'pictures'} to use on getcardflip.com, in the same browser, or after you log in there with this email address.\n\n` : ''}Something off? Reply to this email. We remake it free, and refund you if we still can’t get it right.\n\nCardflip`);
   } else told = await mail(env, 'contact@getcardflip.com', 'PAID, NEEDS A PERSON: instant picture', `Stripe checkout ${s.id} was paid, but the picture or the amount didn’t match.\nReference: ${id.slice(0, 60)}\nLook it up in Stripe, then send the picture or refund it.`);
   if (!told) throw new Stop(502, 'mail', 'email not sent yet');
   await env.DB.prepare('UPDATE payments SET sent=1 WHERE id=?').bind(s.id).run();
+  if (p && !short && !deal.test) await mail(env, 'contact@getcardflip.com', `SOLD: ${deal.n === 1 ? 'one instant picture' : deal.n + ' instant pictures'}, $${(s.amount_total / 100).toFixed(2)}`, `The watermark is off and the buyer’s email went out.\nScene: ${p.scene}\nStripe checkout: ${s.id}\nReference: ${id}`).catch(() => {});
   return { ok: true };
+}
+
+// Every ten minutes: any payment from the last three days whose picture is still locked, missing, or whose email never went out.
+async function checkOrders(env) {
+  const rows = (await env.DB.prepare("SELECT y.id,y.pic,y.sent,y.result,y.created,p.id AS there,p.paid FROM payments y LEFT JOIN pics p ON p.id=y.pic WHERE y.created>? AND y.created<?").bind(now() - 3 * DAY, now() - +(env.ORDER_WAIT || 3e5)).all()).results;
+  const bad = [];
+  for (const y of rows) {
+    if (!y.sent) bad.push([y, 'the buyer’s email has not gone out']);
+    else if (y.result !== 'NEEDS A PERSON' && y.there && !y.paid) bad.push([y, 'the watermark is still on']);
+    else if (y.result === 'unlocked' && y.there && y.created > now() - 15e5 && !(await env.FILES.list({ prefix: 'full:' + y.pic, limit: 1 })).keys.length) bad.push([y, 'the finished picture is missing']);
+  }
+  for (const [y, why] of bad) await alarm(env, 'order:' + y.id, 'a paid order didn’t finish, ' + why, `Stripe checkout ${y.id}\nPicture ${y.pic}\nWhat is wrong: ${why}.\n\nFind the buyer in Stripe by that checkout. Send them their picture, or refund them in Stripe.`);
+  return bad.length;
 }
 
 async function route(req, env, ctx) {
   const url = new URL(req.url), [, , a, b, c] = url.pathname.split('/'), M = req.method;
   if (!url.pathname.startsWith('/api/')) return M === 'GET' ? Response.redirect(env.SITE + url.pathname, 302) : new Response(null, { status: 404 });
   if (a === 'stripe' && M === 'POST') return stripe(req, env, ctx);
-  if (a === 'health') return { ok: true, open: env.OPEN === 'yes', google: !!env.GOOGLE_AI_KEY, mail: !!env.RESEND_KEY, stripe: !!env.STRIPE_WEBHOOK_SECRET };
+  if (a === 'health') return { ok: true, open: env.OPEN === 'yes', google: !!env.GOOGLE_AI_KEY, mail: !!env.RESEND_KEY, stripe: !!env.STRIPE_WEBHOOK_SECRET, orders_stuck: (await env.DB.prepare('SELECT COUNT(*) n FROM payments WHERE sent=0 AND created<?').bind(now() - 3e5).first()).n };
   if (a === 'shared' && M === 'GET') { if (!/^[a-f0-9]{32}$/.test(b || '') || !same(String(c || ''), await linkSig(env, b))) throw new Stop(404, 'gone', 'That link isn’t right.'); const p = await env.DB.prepare('SELECT paid FROM pics WHERE id=?').bind(b).first(); if (!p?.paid) throw new Stop(404, 'gone', 'We can’t find that picture.'); return image(env, b, 'full'); }
   if (a === 'code' && M === 'POST') { if (env.OPEN !== 'yes' && !(await tester(req, env))) throw new Stop(503, 'closed', 'Log in isn’t open yet.'); return sendCode(req, env); }
   if (a === 'login' && M === 'POST') return login(req, env);
@@ -308,11 +327,12 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { status: okay ? 204 : 403, headers: cors });
     let r;
     try { await tables(env); const x = await route(req, env, ctx); r = x instanceof Response ? x : Response.json(x); }
-    catch (e) { if (!(e instanceof Stop)) console.log('error', e.stack || e); const seen = await tester(req, env).catch(() => false); r = Response.json({ code: e.code || 'error', message: (e instanceof Stop ? e.message : 'Something went wrong on our side. ' + BY_HAND) + (seen ? ' [test: ' + (e.why || (e instanceof Stop ? e.code : String(e.message || e))).slice(0, 700) + ']' : '') }, { status: e instanceof Stop ? e.status : 500 }); }
+    catch (e) { if (!(e instanceof Stop)) console.log('error', e.stack || e); if (new URL(req.url).pathname === '/api/stripe' && e.code !== 'sig') await alarm(env, 'stripe', 'a payment message from Stripe failed here', 'Stripe tries again by itself for three days. Check today’s payments in Stripe, and that each buyer got their picture.\n\nWhat went wrong: ' + String(e.message || e).slice(0, 200)); const seen = await tester(req, env).catch(() => false); r = Response.json({ code: e.code || 'error', message: (e instanceof Stop ? e.message : 'Something went wrong on our side. ' + BY_HAND) + (seen ? ' [test: ' + (e.why || (e instanceof Stop ? e.code : String(e.message || e))).slice(0, 700) + ']' : '') }, { status: e instanceof Stop ? e.status : 500 }); }
     r = new Response(r.body, r); for (const [k, v] of Object.entries(cors)) r.headers.set(k, v); return r;
   },
-  async scheduled(_, bound) {
+  async scheduled(event, bound) {
     const env = setUp(bound); await tables(env);
+    if (event.cron !== '17 8 * * *') { await checkOrders(env); return; }
     const old = (await env.DB.prepare('SELECT id FROM pics WHERE expires<? LIMIT 400').bind(now()).all()).results.map((x) => x.id);
     for (let i = 0; i < old.length; i += 20) await erase(env, old.slice(i, i + 20));
     await env.DB.batch([env.DB.prepare('DELETE FROM pics WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM codes WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM payments WHERE created<?').bind(now() - 365 * DAY), env.DB.prepare('DELETE FROM packs WHERE created<?').bind(now() - 365 * DAY), env.DB.prepare('DELETE FROM sessions WHERE expires<?').bind(now()), env.DB.prepare('DELETE FROM counts WHERE day<?').bind(new Date(now() - 2 * DAY).toISOString().slice(0, 10))]);
