@@ -290,6 +290,15 @@ async function route(req, env, ctx) {
   if (a === 'code' && M === 'POST') { if (env.OPEN !== 'yes' && !(await tester(req, env))) throw new Stop(503, 'closed', 'Log in isn’t open yet.'); return sendCode(req, env); }
   if (a === 'login' && M === 'POST') return login(req, env);
   if (a === 'make' && M === 'POST') return make(req, env);
+  // Our own answers to customers, sent as Cardflip. Needs the private test key, and a copy goes to the shop's inbox.
+  if (a === 'reply' && M === 'POST') {
+    if (!(await tester(req, env))) throw new Stop(404, 'none', 'Nothing here.');
+    const b = await req.json(), to = cleanEmail(b.to), subject = String(b.subject || '').trim().slice(0, 150), text = String(b.text || '').trim().slice(0, 5000);
+    if (!subject || text.length < 10) throw new Stop(400, 'text', 'Write a subject and a message.');
+    if (!(await take(env, 'replies', 20))) throw new Stop(429, 'limit', '20 answers a day is the most.');
+    if (!(await mail(env, to, subject, text))) throw new Stop(502, 'mail', 'The email didn’t go out. Try again in a minute.');
+    await mail(env, 'contact@getcardflip.com', `COPY of our answer to ${to}: ${subject}`, text).catch(() => {}); return { sent: true };
+  }
   const me = await who(req, env);
   if (a === 'me' && M === 'GET') return me_(env, me, await tester(req, env));
   if (a === 'logout' && M === 'POST') { if (me.session) await env.DB.prepare('DELETE FROM sessions WHERE hash=?').bind(me.session).run(); return { ok: true }; }
